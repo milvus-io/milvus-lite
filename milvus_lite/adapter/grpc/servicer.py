@@ -26,7 +26,14 @@ import json
 from typing import TYPE_CHECKING
 
 import grpc
-from pymilvus.grpc_gen import common_pb2, milvus_pb2, milvus_pb2_grpc, schema_pb2
+try:
+    from pymilvus.grpc_gen import common_pb2, milvus_pb2, milvus_pb2_grpc, schema_pb2
+except ImportError as e:
+    raise ImportError(
+        "Milvus Lite's gRPC adapter requires 'pymilvus' for Milvus protobuf definitions. "
+        "Install it with: pip install \"milvus-lite[server]\" "
+        "(or pip install \"pymilvus[milvus-lite]\")."
+    ) from e
 
 from milvus_lite.adapter.grpc.errors import (
     SUCCESS as _SUCCESS,
