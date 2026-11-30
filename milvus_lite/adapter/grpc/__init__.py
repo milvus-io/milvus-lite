@@ -17,6 +17,13 @@ CRUD, search, index, partitions, error mapping).
 """
 
 from milvus_lite.adapter.grpc.server import run_server
-from milvus_lite.adapter.grpc.servicer import MilvusServicer
 
 __all__ = ["run_server", "MilvusServicer"]
+
+
+def __getattr__(name: str):
+    if name == "MilvusServicer":
+        from milvus_lite.adapter.grpc.servicer import MilvusServicer
+
+        return MilvusServicer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
