@@ -47,6 +47,9 @@ dev = [
 chinese = [
     "jieba>=0.42",
 ]
+server = [
+    "pymilvus>=2.6.0",
+]
 [project.scripts]
 milvus-lite = "milvus_lite.cmdline:main"
 
