@@ -30,6 +30,7 @@ import math
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -836,6 +837,16 @@ class Collection:
                     record, self._schema, search_projection_plan
                 ),
                 search_params=search_params,
+                distance_filter=(
+                    partial(
+                        _dense_distances_in_range,
+                        radius=radius,
+                        range_filter=range_filter,
+                        metric_type=metric_type,
+                    )
+                    if radius is not None or range_filter is not None
+                    else None
+                ),
             )
 
         # Apply range filter (before group_by)
@@ -2388,6 +2399,33 @@ def _apply_group_by(
         out.append(flattened)
 
     return out
+
+
+def _dense_distances_in_range(
+    distances: np.ndarray,
+    radius: Optional[float],
+    range_filter: Optional[float],
+    metric_type: str,
+) -> np.ndarray:
+    """Mask exact dense candidates using the public distance/score bounds."""
+    # Match the final filter, which receives Python floats from the index.
+    scores = distances.astype(np.float64, copy=False)
+    metric = metric_type.upper()
+    in_range = np.ones(scores.shape, dtype=bool)
+    if metric in {"COSINE", "IP"}:
+        scores = 1.0 - scores if metric == "COSINE" else -scores
+        if radius is not None:
+            in_range &= scores > radius
+        if range_filter is not None:
+            in_range &= scores <= range_filter
+    else:
+        if metric == "L2":
+            scores = scores * scores
+        if radius is not None:
+            in_range &= scores < radius
+        if range_filter is not None:
+            in_range &= scores >= range_filter
+    return in_range
 
 
 def _apply_range_filter(
