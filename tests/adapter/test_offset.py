@@ -138,3 +138,62 @@ def test_grpc_search_offset_empty(milvus_client):
                                    limit=5, offset=100)
     assert len(results[0]) == 0
     milvus_client.drop_collection("off_empty")
+
+
+def test_grpc_query_pk_in_list_honors_limit_and_offset(milvus_client):
+    """query(filter='id in [...]', limit=..., offset=...) must apply pagination."""
+    _setup(milvus_client, "off_pk_in", n=10)
+
+    limited = milvus_client.query(
+        "off_pk_in",
+        filter="id in [0, 1, 2, 3, 4]",
+        output_fields=["id"],
+        limit=2,
+    )
+    assert [r["id"] for r in limited] == [0, 1]
+
+    paged = milvus_client.query(
+        "off_pk_in",
+        filter="id in [0, 1, 2, 3, 4]",
+        output_fields=["id"],
+        limit=2,
+        offset=1,
+    )
+    assert [r["id"] for r in paged] == [1, 2]
+
+    offset_only = milvus_client.query(
+        "off_pk_in",
+        filter="id in [0, 1, 2, 3, 4]",
+        output_fields=["id"],
+        offset=3,
+    )
+    assert [r["id"] for r in offset_only] == [3, 4]
+
+    beyond = milvus_client.query(
+        "off_pk_in",
+        filter="id in [0, 1, 2, 3, 4]",
+        output_fields=["id"],
+        limit=2,
+        offset=10,
+    )
+    assert beyond == []
+
+    # Missing IDs must be skipped before offset/limit are applied.
+    with_missing = milvus_client.query(
+        "off_pk_in",
+        filter="id in [0, 999, 1, 2, 3]",
+        output_fields=["id"],
+        limit=2,
+        offset=1,
+    )
+    assert [r["id"] for r in with_missing] == [1, 2]
+
+    # get(ids=...) without limit/offset continues to return all matching rows.
+    all_by_get = milvus_client.get(
+        "off_pk_in",
+        ids=[0, 1, 2, 3, 4],
+        output_fields=["id"],
+    )
+    assert [r["id"] for r in all_by_get] == [0, 1, 2, 3, 4]
+
+    milvus_client.drop_collection("off_pk_in")

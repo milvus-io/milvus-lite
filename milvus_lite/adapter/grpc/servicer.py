@@ -477,6 +477,10 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
             if pks is not None:
                 rows = col.get(pks, partition_names=partition_names,
                                output_fields=output_fields)
+                if offset > 0:
+                    rows = rows[offset:]
+                if limit is not None and limit >= 0:
+                    rows = rows[:limit]
             else:
                 rows = col.query(
                     expr,
