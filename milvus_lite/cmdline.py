@@ -23,7 +23,6 @@ from milvus_lite.adapter.grpc.server import (
 
 DEFAULT_CHUNK_SIZE = 512 * 1024 * 1024
 DEFAULT_BATCH_SIZE = 1000
-DUMP_ALIAS = "milvus_lite_dump"
 
 
 def bfloat16_to_float32(byte_data: bytes) -> list[float]:
@@ -85,38 +84,45 @@ def dump_collection(
         raise RuntimeError(f"dump path({path}) exists and is not a directory")
 
     pymilvus_api = _load_pymilvus_api()
-    pymilvus_api.connections.connect(DUMP_ALIAS, uri=uri)
+    client = pymilvus_api.MilvusClient(uri=uri)
     try:
-        if not pymilvus_api.utility.has_collection(
-            collection_name, using=DUMP_ALIAS
-        ):
+        if not client.has_collection(collection_name):
             raise RuntimeError(f"Collection: {collection_name} not exists")
 
-        collection = pymilvus_api.Collection(collection_name, using=DUMP_ALIAS)
         # Current Milvus Lite requires loaded collections for query paths.
-        collection.load()
+        client.load_collection(collection_name)
 
-        total_rows = _collection_row_count(collection)
+        collection_info = client.describe_collection(collection_name)
+        schema = pymilvus_api.CollectionSchema.construct_from_dict(
+            collection_info
+        )
+        total_rows = _collection_row_count(client, collection_name)
+        primary_field = getattr(schema, "primary_field", None)
         auto_pk_name = (
-            collection.primary_field.name
-            if getattr(collection.primary_field, "auto_id", False)
+            primary_field.name
+            if primary_field is not None
+            and (
+                getattr(primary_field, "auto_id", False)
+                or getattr(schema, "auto_id", False)
+            )
             else None
         )
         bfloat16_fields, binary_fields = _special_vector_fields(
-            collection.schema.fields,
+            schema.fields,
             pymilvus_api.DataType,
         )
 
         LocalBulkWriter, BulkFileType = _load_bulk_writer()
         writer = LocalBulkWriter(
-            schema=collection.schema,
+            schema=schema,
             local_path=path,
             chunk_size=chunk_size,
             file_type=BulkFileType.JSON,
         )
 
         dumped = 0
-        iterator = collection.query_iterator(
+        iterator = client.query_iterator(
+            collection_name=collection_name,
             batch_size=batch_size,
             output_fields=["*"],
         )
@@ -151,7 +157,7 @@ def dump_collection(
         }
     finally:
         try:
-            pymilvus_api.connections.disconnect(DUMP_ALIAS)
+            client.close()
         except Exception:
             pass
 
@@ -284,16 +290,15 @@ def add_dump_parser(subparsers) -> argparse.ArgumentParser:
 
 def _load_pymilvus_api():
     try:
-        from pymilvus import Collection, DataType, connections, utility
+        from pymilvus import CollectionSchema, DataType, MilvusClient
     except ImportError as e:
         raise RuntimeError(
             "milvus-lite dump requires pymilvus to already be installed."
         ) from e
     return SimpleNamespace(
-        Collection=Collection,
+        CollectionSchema=CollectionSchema,
         DataType=DataType,
-        connections=connections,
-        utility=utility,
+        MilvusClient=MilvusClient,
     )
 
 
@@ -308,8 +313,8 @@ def _load_bulk_writer():
     return LocalBulkWriter, BulkFileType
 
 
-def _collection_row_count(collection) -> int:
-    rows = collection.query("", output_fields=["count(*)"])
+def _collection_row_count(client, collection_name: str) -> int:
+    rows = client.query(collection_name, filter="", output_fields=["count(*)"])
     if not rows:
         return 0
     return int(rows[0].get("count(*)", 0))
