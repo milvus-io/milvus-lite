@@ -58,6 +58,7 @@ from milvus_lite.engine.projection import (
 from milvus_lite.exceptions import (
     CollectionNotFoundError,
     MilvusLiteError,
+    PartitionNotFoundError,
     SchemaValidationError,
 )
 from milvus_lite.schema.types import DataType
@@ -351,31 +352,49 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
         """Two paths:
 
         1. Filter expression looks like ``id in [1,2,3]`` → extract pks
-           and call ``col.delete(pks=[...])`` directly. This is what
-           pymilvus emits for ``client.delete(ids=[...])``.
+           and call ``col.delete(pks=[...])`` directly when no partition
+           is specified; when ``partition_name`` is set, narrow ``pks``
+           via ``col.get(..., partition_names=[partition_name])`` so
+           collection-wide PK tombstones do not affect other partitions.
 
         2. Any other expression → fall back to "query → extract pks →
-           delete". The cost is one extra read pass; it's the only way
-           to honor delete-by-filter without engine-native support.
+           delete", forwarding ``partition_names`` when ``partition_name``
+           is set.
         """
         try:
             col = self._get_collection(request, context)
             partition_name = request.partition_name or None
+            if partition_name is not None and not col.has_partition(partition_name):
+                raise PartitionNotFoundError(partition_name)
 
             pks = self._extract_pks_from_expr(request.expr, col)
-            if pks is None:
-                # Fall back: query to find matching pks, then delete.
-                # Temporarily ensure loaded state for the query, then
+            if pks is None or partition_name is not None:
+                # Temporarily ensure loaded state for the read pass, then
                 # restore — delete should not require explicit load().
                 original_state = col._load_state
                 if original_state != "loaded":
                     col._load_state = "loaded"
                 try:
-                    hits = col.query(request.expr, output_fields=[col._pk_name])
+                    if pks is None:
+                        hits = col.query(
+                            request.expr,
+                            output_fields=[col._pk_name],
+                            partition_names=(
+                                [partition_name]
+                                if partition_name is not None
+                                else None
+                            ),
+                        )
+                    else:
+                        hits = col.get(
+                            pks,
+                            partition_names=[partition_name],
+                            output_fields=[col._pk_name],
+                        )
                 finally:
                     if original_state != "loaded":
                         col._load_state = original_state
-                pks = [r[col._pk_name] for r in hits]
+                pks = list(dict.fromkeys(r[col._pk_name] for r in hits))
 
             count = col.delete(pks, partition_name=partition_name)
             return milvus_pb2.MutationResult(
