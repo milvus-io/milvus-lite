@@ -49,13 +49,55 @@ def test_scalar_placeholders():
     )
 
 
-def test_float_uses_float32_precision():
-    # 0.1 is not exactly representable as float32; do not leak the long
-    # binary expansion into the expression.
+def test_float_uses_shortest_round_trip():
     rendered = render_expr_template(
         "score < {score}", {"score": _value(float_val=0.1)}
     )
     assert rendered == "score < 0.1"
+
+
+def test_float_keeps_full_double_precision():
+    # float_val is a proto double, so 1.000000001 must not become 1.
+    rendered = render_expr_template(
+        "score > {score}", {"score": _value(float_val=1.000000001)}
+    )
+    assert rendered == "score > 1.000000001"
+
+
+def test_double_quoted_braces_are_not_placeholders():
+    # A brace inside a string literal is text, not a template placeholder.
+    assert (
+        render_expr_template(
+            'name == "{name}" AND age > {age}',
+            {"age": _value(int64_val=25)},
+        )
+        == 'name == "{name}" AND age > 25'
+    )
+    assert (
+        render_expr_template('name == "{name}"', {})
+        == 'name == "{name}"'
+    )
+
+
+def test_single_quoted_braces_are_not_placeholders():
+    assert (
+        render_expr_template(
+            "name == '{name}' OR age > {age}",
+            {"age": _value(int64_val=25)},
+        )
+        == "name == '{name}' OR age > 25"
+    )
+
+
+def test_escaped_quote_does_not_end_string_scan():
+    # The escaped quote keeps the literal open, so {name} stays quoted.
+    assert (
+        render_expr_template(
+            "name == \"a\\\"{name}\" AND age > {age}",
+            {"age": _value(int64_val=25)},
+        )
+        == "name == \"a\\\"{name}\" AND age > 25"
+    )
 
 
 def test_string_is_quoted_and_escaped():

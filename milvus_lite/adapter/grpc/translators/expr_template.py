@@ -36,6 +36,47 @@ _STRING_ESCAPES = {
 }
 
 
+_QUOTES = ("'", '"')
+
+
+def _scan(expr: str):
+    """Yield ('text', chunk) / ('placeholder', name) outside quoted strings."""
+    i, n, start = 0, len(expr), 0
+    while i < n:
+        ch = expr[i]
+        if ch in _QUOTES:
+            i = _skip_string(expr, i)  # jump over the whole string literal
+            continue
+        if ch == "{":
+            m = _PLACEHOLDER_RE.match(expr, i)
+            if m:
+                if start < i:
+                    yield "text", expr[start:i]
+                yield "placeholder", m.group(1)
+                i = start = m.end()
+                continue
+        i += 1
+    if start < n:
+        yield "text", expr[start:]
+
+
+def _skip_string(expr: str, start: int) -> int:
+    """Return the index just past the quoted string starting at *start*.
+
+    Mirrors the filter tokenizer: both quote styles and C-style escapes.
+    Unknown escapes are skipped here so the tokenizer reports them.
+    """
+    quote, i, n = expr[start], start + 1, len(expr)
+    while i < n:
+        if expr[i] == "\\":
+            i += 2  # escaped character; may be the closing quote
+            continue
+        if expr[i] == quote:
+            return i + 1
+        i += 1
+    return n  # unterminated string; the tokenizer will reject it
+
+
 def render_expr_template(
     expr: Optional[str],
     values: Any,
@@ -60,7 +101,8 @@ def render_expr_template(
 
     values = values or {}
     missing = sorted(
-        {m.group(1) for m in _PLACEHOLDER_RE.finditer(expr)} - set(values)
+        {chunk for kind, chunk in _scan(expr) if kind == "placeholder"}
+        - set(values)
     )
     if missing:
         names = ", ".join(f"{{{name}}}" for name in missing)
@@ -68,9 +110,9 @@ def render_expr_template(
             f"missing filter template value(s) for {names}"
         )
 
-    return _PLACEHOLDER_RE.sub(
-        lambda m: _render_value(values[m.group(1)], m.group(1)),
-        expr,
+    return "".join(
+        _render_value(values[chunk], chunk) if kind == "placeholder" else chunk
+        for kind, chunk in _scan(expr)
     )
 
 
@@ -82,7 +124,9 @@ def _render_value(value: Any, name: str) -> str:
     if kind == "int64_val":
         return str(value.int64_val)
     if kind == "float_val":
-        return _render_float32(value.float_val, name)
+        # TemplateValue.float_val is a proto double in pymilvus 3.x; reuse
+        # the float64 renderer so no precision is dropped.
+        return _render_double(value.float_val, name)
     if kind == "string_val":
         return _quote_string(value.string_val)
     if kind == "array_val":
@@ -125,17 +169,10 @@ def _render_array(array: Any, name: str) -> str:
     return "[" + ", ".join(items) + "]"
 
 
-def _render_float32(value: float, name: str) -> str:
-    _reject_non_finite(value, name)
-    # TemplateValue.float_val is a 32-bit float.  Nine significant digits
-    # round-trip float32 and avoid emitting 0.10000000149011612 for 0.1.
-    return format(value, ".9g")
-
-
 def _render_double(value: float, name: str) -> str:
     _reject_non_finite(value, name)
-    # TemplateArrayValue.double_data is 64-bit; repr gives the shortest
-    # round-tripping representation.
+    # repr gives the shortest round-tripping float64 representation, so
+    # values like 1.000000001 are not truncated.
     return repr(value)
 
 
