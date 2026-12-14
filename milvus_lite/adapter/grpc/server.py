@@ -28,9 +28,7 @@ from concurrent import futures
 from typing import Optional, Tuple
 
 import grpc
-from pymilvus.grpc_gen import milvus_pb2_grpc
 
-from milvus_lite.adapter.grpc.servicer import MilvusServicer
 from milvus_lite.db import MilvusLite
 
 logger = logging.getLogger(__name__)
@@ -39,6 +37,22 @@ logger = logging.getLogger(__name__)
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 19530
 DEFAULT_MAX_WORKERS = 10
+
+_MISSING_PYMILVUS_MSG = (
+    "Milvus Lite's gRPC server requires 'pymilvus' for Milvus protobuf definitions. "
+    "Install it with: pip install \"milvus-lite[server]\" "
+    "(or pip install \"pymilvus[milvus-lite]\")."
+)
+
+
+def _load_grpc_dependencies():
+    """Import pymilvus protobuf stubs and MilvusServicer lazily."""
+    try:
+        from pymilvus.grpc_gen import milvus_pb2_grpc
+        from milvus_lite.adapter.grpc.servicer import MilvusServicer
+    except ImportError as e:
+        raise ImportError(_MISSING_PYMILVUS_MSG) from e
+    return milvus_pb2_grpc, MilvusServicer
 
 
 def run_server(
@@ -53,6 +67,7 @@ def run_server(
     KeyboardInterrupt, gracefully shuts down (drains in-flight
     requests for up to 5 seconds, then closes the DB).
     """
+    _load_grpc_dependencies()
     db = MilvusLite(data_dir)
     server = _build_server(db, max_workers)
 
@@ -90,6 +105,7 @@ def start_server_in_thread(
             server.stop(grace=2)
             db.close()
     """
+    _load_grpc_dependencies()
     db = MilvusLite(data_dir)
     server = _build_server(db, max_workers)
 
@@ -103,6 +119,7 @@ _MAX_MESSAGE_SIZE = 256 * 1024 * 1024  # 256 MB, matching Milvus Standalone
 
 
 def _build_server(db: MilvusLite, max_workers: int) -> grpc.Server:
+    milvus_pb2_grpc, MilvusServicer = _load_grpc_dependencies()
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
         options=[

@@ -114,7 +114,7 @@ client.drop_collection("docs")
 
 ### Standalone gRPC Server
 
-Use server mode when you want a long-running local process or more than one client.
+Use server mode when you want a long-running local process or more than one client. Server mode uses `pymilvus` protobuf definitions; install it with `pip install -U "milvus-lite[server]"` (or `pip install -U "pymilvus[milvus-lite]"`).
 
 ```bash
 milvus-lite server --data-dir ./data --port 19530
