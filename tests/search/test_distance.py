@@ -101,6 +101,26 @@ def test_l2_batch():
     assert d[1, 0] == pytest.approx(math.sqrt(4 + 9), abs=1e-6)  # diff=[2,3]
 
 
+def test_l2_large_batch_matches_individual_queries(monkeypatch):
+    rng = np.random.default_rng(42)
+    queries = rng.standard_normal((7, 256), dtype=np.float32)
+    candidates = rng.standard_normal((1024, 256), dtype=np.float32)
+    queries[-1] = candidates[0]
+    expected = np.stack([l2_distance(q, candidates) for q in queries])
+
+    # A batched search should not build the full (nq, n, dim) temporary.
+    norm = np.linalg.norm
+
+    def check_block(data, axis):
+        assert data.size < queries.shape[0] * candidates.size
+        return norm(data, axis=axis)
+
+    monkeypatch.setattr(np.linalg, "norm", check_block)
+    actual = l2_distance(queries, candidates)
+    assert actual.dtype == np.float32
+    np.testing.assert_array_equal(actual, expected)
+
+
 # ---------------------------------------------------------------------------
 # IP
 # ---------------------------------------------------------------------------
