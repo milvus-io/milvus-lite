@@ -23,7 +23,7 @@ header carries dtype + shape so reload doesn't need explicit metadata.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 
@@ -75,6 +75,8 @@ class BruteForceIndex(VectorIndex):
         top_k: int,
         valid_mask: Optional[np.ndarray] = None,
         params: Optional[dict] = None,  # noqa: ARG002 — protocol contract
+        *,
+        distance_filter: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Top-k nearest neighbors per query, NumPy brute force.
 
@@ -82,6 +84,9 @@ class BruteForceIndex(VectorIndex):
         rows where mask is True are considered — the corresponding
         local_ids are picked from the unmasked space, so callers can
         use them to index back into the original (full) array.
+
+        distance_filter optionally supplies a mask over each query's distances
+        before applying top_k.
 
         Output is always shaped (nq, top_k); padding with -1 / +inf
         when there are fewer than top_k valid candidates lets callers
@@ -115,7 +120,6 @@ class BruteForceIndex(VectorIndex):
             return result_ids, result_dists
 
         valid_vectors = self._vectors[valid_indices]
-        effective_k = min(top_k, valid_indices.size)
 
         # compute_distances supports batch (nq, dim) → (nq, n) layout.
         all_dists = compute_distances(queries, valid_vectors, self.metric)
@@ -125,14 +129,22 @@ class BruteForceIndex(VectorIndex):
 
         for q in range(nq):
             dists = all_dists[q]
-            if effective_k < valid_indices.size:
+            query_indices = valid_indices
+            if distance_filter is not None:
+                in_range = distance_filter(dists)
+                query_indices = valid_indices[in_range]
+                dists = dists[in_range]
+            effective_k = min(top_k, query_indices.size)
+            if effective_k == 0:
+                continue
+            if effective_k < query_indices.size:
                 part = np.argpartition(dists, effective_k - 1)[:effective_k]
                 order = part[np.argsort(dists[part])]
             else:
                 order = np.argsort(dists)
 
             for j, local_idx in enumerate(order[:effective_k]):
-                result_ids[q, j] = valid_indices[int(local_idx)]
+                result_ids[q, j] = query_indices[int(local_idx)]
                 result_dists[q, j] = float(dists[int(local_idx)])
 
         return result_ids, result_dists

@@ -61,6 +61,7 @@ def execute_search_with_index(
     indexed_filter_plan: Optional["IndexedFilterPlan"] = None,
     project_record_fn: Optional[Callable[[dict], dict]] = None,
     search_params: Optional[Dict[str, Any]] = None,
+    distance_filter: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> List[List[dict]]:
     """Per-source recall + global merge search path.
 
@@ -81,6 +82,8 @@ def execute_search_with_index(
         search_params: optional engine-side ANN tuning params (e.g.
             ``{"ef": 128}`` for HNSW, ``{"nprobe": 16}`` for IVF), forwarded
             to each segment's VectorIndex.search. None = index defaults.
+        distance_filter: optional per-query mask applied before exact top-k.
+            Approximate indexes retain their normal candidate recall.
 
     Returns:
         nq lists of up to top_k result dicts of shape
@@ -211,11 +214,16 @@ def execute_search_with_index(
         # docstring) -- equivalent to an all-true mask but skips the
         # IDSelector path, which otherwise bounds ANN traversal even when
         # nothing is actually excluded.
-        local_ids, dists = index.search(
-            query_vectors, top_k,
-            valid_mask=None if local_mask.all() else local_mask,
-            params=search_params,
-        )
+        mask = None if local_mask.all() else local_mask
+        if distance_filter is not None and isinstance(index, BruteForceIndex):
+            local_ids, dists = index.search(
+                query_vectors, top_k, valid_mask=mask, params=search_params,
+                distance_filter=distance_filter,
+            )
+        else:
+            local_ids, dists = index.search(
+                query_vectors, top_k, valid_mask=mask, params=search_params,
+            )
         for q in range(nq):
             for j in range(top_k):
                 lid = int(local_ids[q, j])
