@@ -735,6 +735,8 @@ class Collection:
             raise TypeError(
                 f"query_vectors must be a list, got {type(query_vectors).__name__}"
             )
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise SchemaValidationError(f"offset must be >= 0, got {offset}")
         if not query_vectors:
             return []
 
@@ -840,7 +842,11 @@ class Collection:
 
         # Apply range filter (before group_by)
         if radius is not None or range_filter is not None:
-            range_limit = effective_top_k if ranker is not None else top_k + offset
+            range_limit = (
+                effective_top_k
+                if (ranker is not None or group_by_field is not None)
+                else top_k + offset
+            )
             raw_results = _apply_range_filter(
                 raw_results, radius, range_filter, range_limit,
                 metric_type=metric_type,
@@ -860,10 +866,10 @@ class Collection:
 
         if group_by_field is not None:
             raw_results = _apply_group_by(
-                raw_results, group_by_field, top_k + offset,
-                group_size, strict_group_size,
+                raw_results, group_by_field, top_k,
+                group_size, strict_group_size, offset,
             )
-        if offset > 0:
+        elif offset > 0:
             raw_results = [hits[offset:offset + top_k] for hits in raw_results]
         elif ranker is not None:
             raw_results = [hits[:top_k] for hits in raw_results]
@@ -2336,6 +2342,7 @@ def _apply_group_by(
     limit: int,
     group_size: int,
     strict_group_size: bool,
+    offset: int = 0,
 ) -> List[List[dict]]:
     """Post-process search results to group by a scalar field.
 
@@ -2344,7 +2351,7 @@ def _apply_group_by(
     2. Group by group_by_field value.
     3. Each group keeps up to group_size hits.
     4. If strict_group_size, discard groups with < group_size hits.
-    5. Take the first `limit` groups.
+    5. Skip the first `offset` groups, then take the next `limit` groups.
     6. Flatten groups back into a single list (groups ordered by their
        best hit's distance).
 
@@ -2379,8 +2386,8 @@ def _apply_group_by(
         if strict_group_size:
             group_order = [g for g in group_order if len(groups[g]) == group_size]
 
-        # Take first `limit` groups, flatten
-        selected_groups = group_order[:limit]
+        # Skip `offset` groups, then take the next `limit` groups, flatten
+        selected_groups = group_order[offset:offset+limit]
         flattened: list = []
         for gval in selected_groups:
             flattened.extend(groups[gval])
