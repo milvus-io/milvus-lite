@@ -64,6 +64,22 @@ def test_repeated_flush_triggers_compaction(tmp_path, schema, monkeypatch):
     col.close()
 
 
+def test_full_segments_do_not_block_later_flushes(tmp_path, schema, monkeypatch):
+    """Two full outputs should not hide the next four half-size files."""
+    monkeypatch.setattr("milvus_lite.engine.compaction.MAX_SEGMENT_ROWS", 4)
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        for i in range(0, 16, 2):
+            col.insert([_rec(i), _rec(i + 1)])
+            col.flush()
+            col._wait_for_bg()
+
+        assert len(col._manifest.get_data_files(DEFAULT_PARTITION)) == 4
+        assert col.num_entities == 16
+    finally:
+        col.close()
+
+
 def test_compaction_preserves_search_results(tmp_path, schema, monkeypatch):
     """Search must return the same results before and after compaction."""
     import numpy as np
