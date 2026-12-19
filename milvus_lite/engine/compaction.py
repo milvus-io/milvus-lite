@@ -156,15 +156,16 @@ class CompactionManager:
 
         Strategy:
             - First, look for a bucket with >= MIN_FILES_PER_BUCKET.
-              Take as many files as fit under MAX_SEGMENT_ROWS.
+              Take as many files as fit under 2×MAX_SEGMENT_ROWS.
             - Else, if total file count > MAX_DATA_FILES, greedily pack
-              smallest-first across buckets, capped at MAX_SEGMENT_ROWS.
+              smallest-first across buckets under the same row budget.
             - Else None.
         """
         for bucket in buckets:
             if len(bucket) >= COMPACTION_MIN_FILES_PER_BUCKET:
                 picked = CompactionManager._cap_by_row_limit(
                     [fn for fn, _ in bucket], partition_dir,
+                    min_files=COMPACTION_MIN_FILES_PER_BUCKET,
                 )
                 if len(picked) >= COMPACTION_MIN_FILES_PER_BUCKET:
                     return picked
@@ -179,10 +180,9 @@ class CompactionManager:
 
     @staticmethod
     def _cap_by_row_limit(
-        files: List[str], partition_dir: str,
+        files: List[str], partition_dir: str, *, min_files: int = 0,
     ) -> List[str]:
-        """Select a prefix of *files* whose combined row count fits
-        under 2×MAX_SEGMENT_ROWS.
+        """Select files whose combined row count fits under 2×MAX_SEGMENT_ROWS.
 
         The 2x budget gives compaction room for shrinkage from dedup
         and tombstone filtering — if the merged live rows exceed
@@ -192,7 +192,7 @@ class CompactionManager:
         """
         import pyarrow.parquet as pq
         budget = 2 * MAX_SEGMENT_ROWS
-        out: List[str] = []
+        picked: List[Tuple[str, int]] = []
         total = 0
         for fn in files:
             abs_path = os.path.join(partition_dir, fn)
@@ -203,10 +203,17 @@ class CompactionManager:
             if n >= budget:
                 continue  # single file already too large — terminal, skip
             if total + n > budget:
-                break
-            out.append(fn)
+                if len(picked) >= min_files:
+                    break
+                # Make room for later flushes until enough files fit.
+                largest = max(picked, key=lambda item: item[1])
+                if n >= largest[1]:
+                    continue
+                picked.remove(largest)
+                total -= largest[1]
+            picked.append((fn, n))
             total += n
-        return out
+        return [fn for fn, _ in picked]
 
     # ── core compaction ─────────────────────────────────────────
 
