@@ -330,6 +330,13 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
     def Upsert(self, request, context):
         """Upsert with partial update — merges new fields onto existing
         records so callers don't need to provide every field."""
+        if (
+            "write_condition" in request.DESCRIPTOR.fields_by_name
+            and request.HasField("write_condition")
+        ):
+            return milvus_pb2.MutationResult(
+                status=self._unimplemented(context, "conditional upsert"),
+            )
         try:
             col = self._get_collection(request, context)
             records = fields_data_to_records(
