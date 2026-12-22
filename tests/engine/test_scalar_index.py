@@ -604,3 +604,68 @@ def test_recovery_cleans_orphan_idx_and_sidx_independently(tmp_path):
         assert hits[0][0]["id"] == 1
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize('residual,columns', [
+    ('metadata["file_id"] == "a"', ['metadata']),
+    ('tag == "a"', ['$meta']),
+    ('category like "t%"', ['category']),
+    ('metadata["file_id"] is null', ['metadata']),
+])
+@pytest.mark.parametrize('age', [20, 100])
+def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, age):
+    import milvus_lite.search.filter as filters
+    schema = CollectionSchema(fields=[
+        FieldSchema(name='vec', dtype=DataType.FLOAT_VECTOR, dim=4),
+        FieldSchema(name='id', dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name='age', dtype=DataType.INT64, nullable=True),
+        FieldSchema(name='metadata', dtype=DataType.JSON),
+        FieldSchema(name='category', dtype=DataType.VARCHAR, max_length=64, nullable=True),
+    ], enable_dynamic_field=True)
+    collection = Collection('partial', str(tmp_path), schema)
+    try:
+        collection.insert([
+            {'vec': [1, 0, 0, 0], 'id': i, 'age': value, 'metadata': {'file_id': 'a' if i % 2 else None},
+             'category': 'tech' if i % 2 else None, 'tag': 'a'}
+            for i, value in enumerate([10, 30, 40, None])
+        ])
+        collection.flush()
+        expr = f'age > {age} and ({residual})'
+        expected = collection.query(expr, output_fields=['id'])
+        collection.create_index('age', {'index_type': 'INVERTED'})
+        collection.load()
+        original = filters.evaluate_mask
+        calls = []
+
+        def spy(compiled, table):
+            calls.append((table.num_rows, table.column_names))
+            return original(compiled, table)
+
+        monkeypatch.setattr(filters, 'evaluate_mask', spy)
+        assert collection.query(expr, output_fields=['id']) == expected
+        assert calls == ([(2, columns)] if age == 20 else [])
+    finally:
+        collection.close()
+
+
+@pytest.mark.parametrize('residual', ['true', '1 == 1'])
+def test_partial_filter_constant_residual(tmp_path, residual):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name='vec', dtype=DataType.FLOAT_VECTOR, dim=4),
+        FieldSchema(name='id', dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name='age', dtype=DataType.INT64, nullable=True),
+    ])
+    collection = Collection('partial_const', str(tmp_path), schema)
+    try:
+        collection.insert([
+            {'vec': [1, 0, 0, 0], 'id': i, 'age': value}
+            for i, value in enumerate([10, 30, 40, None])
+        ])
+        collection.flush()
+        expr = f'age > 20 and {residual}'
+        expected = collection.query(expr, output_fields=['id'])
+        collection.create_index('age', {'index_type': 'INVERTED'})
+        collection.load()
+        assert collection.query(expr, output_fields=['id']) == expected
+    finally:
+        collection.close()
