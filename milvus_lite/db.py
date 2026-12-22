@@ -536,9 +536,9 @@ class MilvusLite:
             col = self.get_collection(name, database_name=database_name)
             with col._maintenance_lock:
                 partition_names = col._manifest.list_partitions()
-                index_specs = copy.deepcopy(col._manifest.index_specs)
+                index_specs = col._manifest.index_specs
                 schema_version = col._manifest.schema_version
-            was_loaded = col.load_state == "loaded"
+                was_loaded = col.load_state == "loaded"
             self._collections.pop(key, None)
             col.close()
 

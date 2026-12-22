@@ -201,3 +201,38 @@ def test_schema_save_failure_cleanup(tmp_path, schema):
                 db.create_collection("docs", schema, properties={"x": 1})
         assert not (tmp_path / "collections" / "docs").exists()
         assert schema.properties == {}
+
+
+def test_truncate_preserves_index_specs(tmp_path, schema):
+    expected_index = {
+        "field_name": "vec",
+        "index_type": "HNSW",
+        "metric_type": "COSINE",
+        "build_params": {"M": 8, "efConstruction": 64},
+        "search_params": {"ef": 32},
+    }
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema)
+        col.create_index(
+            "vec",
+            {
+                "index_type": "HNSW",
+                "metric_type": "COSINE",
+                "params": {"M": 8, "efConstruction": 64},
+                "search_params": {"ef": 32},
+            },
+        )
+        col.load()
+        col.insert([{"id": 1, "vec": [1.0, 0.0, 0.0, 0.0]}])
+
+        db.truncate_collection("docs")
+
+        assert db.get_collection_stats("docs")["row_count"] == 0
+        fresh = db.get_collection("docs")
+        assert fresh.load_state == "loaded"
+        assert fresh.get_index_info("vec") == expected_index
+
+    with MilvusLite(str(tmp_path)) as db:
+        reopened = db.get_collection("docs")
+        assert reopened.get_index_info("vec") == expected_index
+        assert db.get_collection_stats("docs")["row_count"] == 0
