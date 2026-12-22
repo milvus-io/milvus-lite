@@ -7,7 +7,7 @@ from milvus_lite.index.scalar.capabilities import (
     SUPPORTED_SCALAR_INDEX_DTYPES,
 )
 from milvus_lite.index.scalar.inverted import ScalarInvertedIndex
-from milvus_lite.index.scalar.planner import IndexedFilterPlan, ScalarPredicate, plan_indexed_filter
+from milvus_lite.index.scalar.planner import PartialIndexedFilterPlan, IndexedFilterPlan, ScalarPredicate, plan_indexed_filter
 
 __all__ = [
     "IMPLEMENTED_SCALAR_INDEX_TYPES",
@@ -17,5 +17,6 @@ __all__ = [
     "ScalarInvertedIndex",
     "ScalarPredicate",
     "IndexedFilterPlan",
+    "PartialIndexedFilterPlan",
     "plan_indexed_filter",
 ]

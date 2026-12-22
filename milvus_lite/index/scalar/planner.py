@@ -104,8 +104,62 @@ _REVERSE_OP = {
 }
 
 
-def plan_indexed_filter(compiled, indexed_fields: Iterable[str]) -> Optional[IndexedFilterPlan]:
-    return _plan(compiled.ast, set(indexed_fields))
+@dataclass(frozen=True)
+class PartialIndexedFilterPlan:
+    indexed_plan: IndexedFilterPlan
+    residual: Any
+    residual_backend: str
+
+    @property
+    def required_fields(self) -> frozenset[str]:
+        return self.indexed_plan.required_fields
+
+
+def _residual_backend(node):
+    from dataclasses import fields, is_dataclass
+    from milvus_lite.search.filter.ast import (
+        GeometryOp, GeometryIsValidOp, GeometryDWithinOp, PathAccess,
+        TextMatchOp, ArrayContainsOp, ArrayLengthOp, MetaAccess,
+    )
+    if isinstance(node, (GeometryOp, GeometryIsValidOp, GeometryDWithinOp,
+                         PathAccess, TextMatchOp, ArrayContainsOp, ArrayLengthOp)):
+        return "python"
+    if isinstance(node, MetaAccess):
+        return "hybrid"
+    children = node if isinstance(node, tuple) else (
+        tuple(getattr(node, f.name) for f in fields(node)) if is_dataclass(node) else ()
+    )
+    backends = {_residual_backend(child) for child in children}
+    return "python" if "python" in backends else "hybrid" if "hybrid" in backends else "arrow"
+
+
+def plan_indexed_filter(compiled, indexed_fields: Iterable[str]):
+    indexed_fields = set(indexed_fields)
+    full = _plan(compiled.ast, indexed_fields)
+    if full is not None or not isinstance(compiled.ast, And):
+        return full
+
+    def conjuncts(node):
+        if isinstance(node, And):
+            for operand in node.operands:
+                yield from conjuncts(operand)
+        else:
+            yield node
+
+    indexed, residual = [], []
+    for node in conjuncts(compiled.ast):
+        plan = _plan(node, indexed_fields)
+        if plan is None:
+            residual.append(node)
+        else:
+            indexed.append(plan)
+    if not indexed:
+        return None
+    rest = residual[0] if len(residual) == 1 else And(tuple(residual), compiled.ast.pos)
+    return PartialIndexedFilterPlan(
+        indexed[0] if len(indexed) == 1 else AndPlan(tuple(indexed)),
+        rest, _residual_backend(rest),
+    )
 
 
 def _plan(node, indexed_fields: set[str]) -> Optional[IndexedFilterPlan]:

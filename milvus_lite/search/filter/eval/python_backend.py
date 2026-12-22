@@ -99,6 +99,19 @@ def _get_like_regex(pattern: str) -> "re.Pattern[str]":
     return _like_to_regex(pattern)
 
 
+def collect_referenced_columns(node) -> set[str]:
+    """Collect physical columns across every dataclass AST node."""
+    from dataclasses import fields, is_dataclass
+    if isinstance(node, FieldRef):
+        return {node.name}
+    if isinstance(node, MetaAccess):
+        return {"$meta"}
+    children = node if isinstance(node, tuple) else (
+        tuple(getattr(node, f.name) for f in fields(node)) if is_dataclass(node) else ()
+    )
+    return set().union(*(collect_referenced_columns(child) for child in children))
+
+
 def evaluate_python(
     compiled: "CompiledExpr",
     data: Union[pa.Table, pa.RecordBatch],
@@ -110,7 +123,13 @@ def evaluate_python(
     if isinstance(data, pa.RecordBatch):
         data = pa.Table.from_batches([data])
 
-    rows = data.to_pylist()
+    if data.num_rows == 0:
+        return pa.array([], type=pa.bool_())
+    needed = collect_referenced_columns(compiled.ast)
+    selected = [name for name in data.column_names if name in needed]
+    if not selected:
+        return pa.array([bool(_eval_row(compiled.ast, {}))] * data.num_rows, type=pa.bool_())
+    rows = data.select(selected).to_pylist()
     out = [False] * len(rows)
     for i, row in enumerate(rows):
         result = _eval_row(compiled.ast, row)

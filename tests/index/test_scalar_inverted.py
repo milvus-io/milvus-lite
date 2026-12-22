@@ -96,3 +96,52 @@ def test_planner_falls_back_for_dynamic_field_in_and_null():
 
     assert plan_indexed_filter(compile_filter("color in ['red']", schema), {"age"}) is None
     assert plan_indexed_filter(compile_filter("color is null", schema), {"age"}) is None
+
+
+@pytest.mark.parametrize('expr,kind', [
+    ('age > 20 and (category like "t%" and age < 40)', 'partial'),
+    ('age > 20 and age < 40', 'full'),
+    ('category like "t%" and category != "news"', 'none'),
+    ('age > 20 or category like "t%"', 'none'),
+    ('not (age > 20 and category like "t%")', 'none'),
+])
+def test_partial_planner(expr, kind):
+    from milvus_lite.index.scalar import PartialIndexedFilterPlan
+    schema = CollectionSchema(fields=[
+        FieldSchema(name='id', dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name='age', dtype=DataType.INT64, nullable=True),
+        FieldSchema(name='category', dtype=DataType.VARCHAR, max_length=64),
+    ])
+    plan = plan_indexed_filter(compile_filter(expr, schema), {'age'})
+    if kind == 'none':
+        assert plan is None
+    elif kind == 'partial':
+        assert isinstance(plan, PartialIndexedFilterPlan)
+        assert plan.residual_backend == 'arrow'
+    else:
+        assert plan is not None and not isinstance(plan, PartialIndexedFilterPlan)
+
+
+def test_python_projects_before_materialization():
+    from types import SimpleNamespace
+    from milvus_lite.search.filter.ast import FieldRef, IsNullOp, BoolLit
+    from milvus_lite.search.filter.eval.python_backend import evaluate_python
+
+    class TableSpy:
+        num_rows = 2
+        column_names = ['age', 'vec', 'large_text']
+
+        def select(self, columns):
+            assert columns == ['age']
+            return pa.table({'age': [None, 1]})
+
+        def to_pylist(self):
+            pytest.fail('unprojected table materialized')
+
+    table = TableSpy()
+    compiled = SimpleNamespace(ast=IsNullOp(FieldRef('age', 0), False, 0))
+    assert evaluate_python(compiled, table).to_pylist() == [True, False]
+    compiled.ast = BoolLit(True, 0)
+    assert evaluate_python(compiled, table).to_pylist() == [True, True]
+    table.num_rows = 0
+    assert evaluate_python(compiled, table).to_pylist() == []
