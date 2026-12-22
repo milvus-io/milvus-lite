@@ -201,21 +201,35 @@ def execute_search_with_index(
         n_valid = int(local_mask.sum())
         if n_valid == 0:
             return
-        # When top_k covers every valid row, the exact answer is "all of
-        # them", so use brute force. An ANN graph (e.g. HNSW) can leave a
-        # node unreachable, which would silently drop it even from
-        # pk-restricted or "return everything" searches.
-        if index is None or n_valid <= top_k:
-            index = BruteForceIndex.build(vectors, metric_type)
-        # valid_mask=None means "all rows valid" (see VectorIndex.search
-        # docstring) -- equivalent to an all-true mask but skips the
-        # IDSelector path, which otherwise bounds ANN traversal even when
-        # nothing is actually excluded.
-        local_ids, dists = index.search(
-            query_vectors, top_k,
-            valid_mask=None if local_mask.all() else local_mask,
-            params=search_params,
-        )
+        filtered = n_valid < n
+        valid_indices = np.flatnonzero(local_mask) if filtered else None
+
+        def exact_subset(queries):
+            if not filtered:
+                return BruteForceIndex.build(vectors, metric_type).search(queries, top_k)
+            subset = BruteForceIndex.build(vectors[valid_indices], metric_type)
+            ids, scores = subset.search(queries, top_k)
+            present = ids >= 0
+            ids[present] = valid_indices[ids[present]]
+            return ids, scores
+        if (index is None or n_valid <= top_k or
+                (filtered and (n_valid <= max(top_k * 4, 256) or
+                 (n_valid / n <= 0.05 and n_valid <= 2048)))):
+            local_ids, dists = exact_subset(query_vectors)
+        else:
+            local_ids, dists = index.search(
+                query_vectors, top_k,
+                valid_mask=local_mask if filtered else None,
+                params=search_params,
+            )
+            short_qs = np.flatnonzero(
+                (local_ids >= 0).sum(axis=1) < min(top_k, n_valid)
+            )
+            if short_qs.size:
+                local_ids, dists = local_ids.copy(), dists.copy()
+                local_ids[short_qs], dists[short_qs] = exact_subset(
+                    query_vectors[short_qs]
+                )
         for q in range(nq):
             for j in range(top_k):
                 lid = int(local_ids[q, j])
