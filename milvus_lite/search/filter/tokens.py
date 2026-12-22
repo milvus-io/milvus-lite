@@ -291,6 +291,28 @@ def _read_string(source: str, start: int) -> tuple[Token, int]:
                     "unterminated string literal", source, start,
                 )
             esc = source[i + 1]
+            if esc == "u":
+                escape_start = i
+                codepoint = _read_unicode_escape(source, i)
+                i += 6
+                if 0xD800 <= codepoint <= 0xDBFF:
+                    if source[i:i + 2] != "\\u":
+                        raise FilterParseError(
+                            "unpaired high surrogate", source, escape_start, span=6,
+                        )
+                    low = _read_unicode_escape(source, i)
+                    if not 0xDC00 <= low <= 0xDFFF:
+                        raise FilterParseError(
+                            "unpaired high surrogate", source, escape_start, span=6,
+                        )
+                    codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + low - 0xDC00
+                    i += 6
+                elif 0xDC00 <= codepoint <= 0xDFFF:
+                    raise FilterParseError(
+                        "unpaired low surrogate", source, escape_start, span=6,
+                    )
+                out_chars.append(chr(codepoint))
+                continue
             mapped = _ESCAPE_MAP.get(esc)
             if mapped is None:
                 raise FilterParseError(
@@ -311,9 +333,21 @@ def _read_string(source: str, start: int) -> tuple[Token, int]:
     )
 
 
+def _read_unicode_escape(source: str, start: int) -> int:
+    """Read the four hexadecimal digits following a Unicode escape marker."""
+    digits = source[start + 2:start + 6]
+    if len(digits) != 4 or any(ch not in "0123456789abcdefABCDEF" for ch in digits):
+        raise FilterParseError(
+            "invalid Unicode escape (expected four hex digits)", source, start,
+            span=min(6, len(source) - start),
+        )
+    return int(digits, 16)
+
+
 _ESCAPE_MAP = {
     '"': '"', "'": "'", "\\": "\\",
     "n": "\n", "r": "\r", "t": "\t",
+    "b": "\b", "f": "\f", "/": "/",
 }
 
 
