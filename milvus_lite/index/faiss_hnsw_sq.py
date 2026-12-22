@@ -116,7 +116,6 @@ class FaissHnswSqIndex(VectorIndex):
 
         params = params or {}
         ef = int(params.get("ef", 64))
-        self._index.hnsw.efSearch = ef
 
         queries_c = np.ascontiguousarray(queries, dtype=np.float32)
 
@@ -129,12 +128,28 @@ class FaissHnswSqIndex(VectorIndex):
             valid_indices = np.flatnonzero(valid_mask).astype(np.int64)
             if valid_indices.size == 0:
                 return result_ids, result_dists
+            n_valid = valid_indices.size
             sel = faiss.IDSelectorBatch(valid_indices)
             # SearchParametersHNSW overrides the index-level efSearch.
             sp = faiss.SearchParametersHNSW(sel=sel, efSearch=ef)
             faiss_dists, faiss_ids = self._index.search(queries_c, top_k, params=sp)
+            for _ in range(4):
+                short_qs = np.flatnonzero(
+                    ((faiss_ids >= 0) & (faiss_dists < 1e30)).sum(axis=1)
+                    < min(top_k, n_valid)
+                )
+                if short_qs.size == 0 or ef >= self.num_vectors:
+                    break
+                ef = min(self.num_vectors, max(ef * 2, top_k * 2, 64))
+                retry_dists, retry_ids = self._index.search(
+                    queries_c[short_qs], top_k,
+                    params=faiss.SearchParametersHNSW(sel=sel, efSearch=ef),
+                )
+                faiss_dists[short_qs], faiss_ids[short_qs] = retry_dists, retry_ids
         else:
-            faiss_dists, faiss_ids = self._index.search(queries_c, top_k)
+            faiss_dists, faiss_ids = self._index.search(
+                queries_c, top_k, params=faiss.SearchParametersHNSW(efSearch=ef),
+            )
 
         for q in range(nq):
             for j in range(top_k):

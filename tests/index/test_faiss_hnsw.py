@@ -218,8 +218,9 @@ def test_search_params_ef_reaches_selector(index_type, vectors, queries, monkeyp
         return captured[-1]
 
     monkeypatch.setattr(faiss, "SearchParametersHNSW", capture)
-    idx = index_cls.build(vectors, "L2", HNSW_PARAMS)
-    idx.search(queries, top_k=5, valid_mask=np.ones(100, dtype=bool), params={"ef": 123})
+    large_vectors = np.random.default_rng(42).normal(size=(1000, 8)).astype(np.float32)
+    idx = index_cls.build(large_vectors, "L2", HNSW_PARAMS)
+    idx.search(queries, top_k=5, valid_mask=np.ones(1000, dtype=bool), params={"ef": 123})
 
     assert captured[0].efSearch == 123
 
@@ -268,3 +269,42 @@ def test_load_dim_mismatch_raises(tmp_path, vectors):
     idx.save(path)
     with pytest.raises(ValueError, match="dim"):
         FaissHnswIndex.load(path, metric="L2", dim=16)
+
+
+@pytest.mark.parametrize("metric", ["COSINE", "L2", "IP"])
+@pytest.mark.parametrize("n,n_valid", [(4000, 20), (5000, 400)])
+def test_filtered_cardinality_regression(metric, n, n_valid):
+    from milvus_lite.index.brute_force import BruteForceIndex
+    rng = np.random.default_rng(398)
+    vectors = rng.normal(size=(n, 32)).astype(np.float32)
+    queries = rng.normal(size=(50, 32)).astype(np.float32)
+    mask = np.arange(n) % (n // n_valid) == 7
+    index = FaissHnswIndex.build(vectors, metric)
+    ids, scores = index.search(queries, 10, mask, {"ef": 1})
+    assert np.all((ids >= 0).sum(axis=1) == 10)
+    assert np.all(mask[ids])
+    if n_valid == 20:
+        expected_ids, expected_scores = BruteForceIndex.build(vectors, metric).search(
+            queries, 10, mask,
+        )
+        np.testing.assert_array_equal(ids, expected_ids)
+        np.testing.assert_allclose(scores, expected_scores, atol=2e-6)
+
+
+@pytest.mark.parametrize("cls", [FaissHnswIndex, FaissHnswSqIndex])
+def test_concurrent_search_parameters_are_local(cls):
+    from concurrent.futures import ThreadPoolExecutor
+    rng = np.random.default_rng(398)
+    vectors = rng.normal(size=(500, 16)).astype(np.float32)
+    index = cls.build(vectors, "L2")
+    original = index._index.hnsw.efSearch
+
+    def search(ef):
+        for mask in [None, np.arange(500) % 2 == 0]:
+            ids, _ = index.search(vectors[:2], 10, mask, {"ef": ef})
+            assert np.all(ids >= 0)
+            assert index._index.hnsw.efSearch == original
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(search, [8, 32, 64, 128] * 3))
+    assert index._index.hnsw.efSearch == original

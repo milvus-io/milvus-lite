@@ -448,3 +448,41 @@ def test_exact_when_top_k_covers_all_valid_rows(tmp_path, schema):
         assert everything[0][0]["id"] == missing_pk
     finally:
         c.close()
+
+
+@pytest.mark.parametrize("index_type", ["HNSW", "HNSW_SQ"])
+@pytest.mark.parametrize("metric", ["COSINE", "L2", "IP"])
+def test_sparse_tenant_indexed_search(tmp_path, index_type, metric):
+    pytest.importorskip("faiss")
+    from milvus_lite.index.brute_force import BruteForceIndex
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=16),
+        FieldSchema(name="tenant", dtype=DataType.INT64),
+    ])
+    rng = np.random.default_rng(398)
+    vectors = rng.normal(size=(4000, 16)).astype(np.float32)
+    queries = rng.normal(size=(50, 16)).astype(np.float32)
+    c = Collection("tenants", str(tmp_path / "data"), schema)
+    try:
+        c.insert([{"id": i, "vec": v.tolist(), "tenant": i % 200}
+                  for i, v in enumerate(vectors)])
+        c.flush()
+        c.create_index("vec", {"index_type": index_type, "metric_type": metric,
+                               "params": {"M": 16, "efConstruction": 100}})
+        c.create_index("tenant", {"index_type": "INVERTED"})
+        (seg,) = c._segment_cache.values()  # noqa: SLF001
+        assert seg.index is not None and seg.index.index_type == index_type
+        assert "tenant" in seg.scalar_indexes
+        results = c.search(queries.tolist(), top_k=10, expr="tenant == 7")
+        ids, scores = BruteForceIndex.build(vectors, metric).search(
+            queries, 10, np.arange(4000) % 200 == 7,
+        )
+        scores = 1 - scores if metric == "COSINE" else (-scores if metric == "IP" else scores ** 2)
+        assert all(len(row) == 10 for row in results)
+        np.testing.assert_array_equal([[h["id"] for h in row] for row in results], ids)
+        np.testing.assert_allclose(
+            [[h["distance"] for h in row] for row in results], scores, atol=2e-6,
+        )
+    finally:
+        c.close()
