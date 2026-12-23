@@ -28,13 +28,13 @@ from pymilvus import DataType, Function, FunctionType, MilvusClient
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _create_fts_collection(client, name, *, with_dense=True):
+def _create_fts_collection(client, name, *, with_dense=True, tokenizer="standard"):
     """Create a collection with BM25 function."""
     schema = MilvusClient.create_schema(auto_id=False)
     schema.add_field("id", DataType.INT64, is_primary=True)
     schema.add_field("text", DataType.VARCHAR, max_length=65535,
                      enable_analyzer=True, enable_match=True,
-                     analyzer_params={"tokenizer": "standard"})
+                     analyzer_params={"tokenizer": tokenizer})
     schema.add_field("category", DataType.VARCHAR, max_length=100, nullable=True)
     if with_dense:
         schema.add_field("dense", DataType.FLOAT_VECTOR, dim=4)
@@ -123,6 +123,27 @@ def test_bm25_search_text_query(milvus_client):
     for doc_id in [2, 4, 5, 6]:
         assert doc_id not in hit_ids
 
+    milvus_client.drop_collection(name)
+
+
+def test_bm25_jieba_matches_terms_in_unspaced_chinese(milvus_client):
+    pytest.importorskip("jieba")
+    name = _create_fts_collection(
+        milvus_client, "fts_jieba", with_dense=False, tokenizer="jieba",
+    )
+    milvus_client.insert(name, [
+        {"id": 1, "text": "人工智能向量数据库检索系统"},
+        {"id": 2, "text": "天气预报"},
+    ])
+    indexes = milvus_client.prepare_index_params()
+    indexes.add_index(field_name="bm25_emb", index_type="SPARSE_INVERTED_INDEX",
+                      metric_type="BM25")
+    milvus_client.create_index(name, indexes)
+    milvus_client.load_collection(name)
+    milvus_client.flush(name)
+
+    [hits] = milvus_client.search(name, data=["向量数据库"], anns_field="bm25_emb", limit=2)
+    assert [hit["id"] for hit in hits] == [1]
     milvus_client.drop_collection(name)
 
 

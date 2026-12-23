@@ -210,6 +210,14 @@ BM25 Function output fields use the source text on both insert and search. Do no
 write the generated sparse field or submit precomputed vectors to that field.
 Use an ordinary sparse field with IP for externally generated embeddings.
 
+The standard tokenizer keeps a continuous run of Chinese characters together.
+For example, a query for `向量数据库` will miss `人工智能向量数据库检索系统`
+with the default tokenizer. To segment Chinese text, install
+`pip install "milvus-lite[chinese]"` and pass
+`analyzer_params={"tokenizer": "jieba"}` to the text field's
+`schema.add_field` call below. Choose the analyzer before inserting documents
+so indexing and querying use the same tokens.
+
 ```python
 from pymilvus import DataType, Function, FunctionType, MilvusClient
 
