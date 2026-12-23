@@ -104,3 +104,39 @@ def test_connection_survives_unimplemented_call(grpc_server, milvus_client):
         assert "milvus_lite" in v.lower()
     finally:
         connections.disconnect(alias)
+
+
+def test_run_server_waits_for_shutdown_before_closing_db(tmp_path, monkeypatch):
+    """server.stop() returns immediately, so run_server must wait on the
+    returned event before closing the DB under in-flight requests."""
+    from milvus_lite.adapter.grpc import server as server_module
+
+    events = []
+
+    class StoppedEvent:
+        def wait(self):
+            events.append("server stopped")
+
+    class InterruptedServer:
+        def add_insecure_port(self, address):
+            return 0
+
+        def start(self):
+            pass
+
+        def wait_for_termination(self):
+            raise KeyboardInterrupt
+
+        def stop(self, grace):
+            return StoppedEvent()
+
+    monkeypatch.setattr(
+        server_module, "_build_server", lambda db, workers: InterruptedServer()
+    )
+    monkeypatch.setattr(
+        server_module.MilvusLite, "close", lambda self: events.append("db closed")
+    )
+
+    server_module.run_server(str(tmp_path / "data"))
+
+    assert events == ["server stopped", "db closed"]

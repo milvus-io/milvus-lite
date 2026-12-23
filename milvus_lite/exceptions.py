@@ -50,6 +50,10 @@ class DataDirLockedError(MilvusLiteError):
     """Another process holds the data_dir LOCK file."""
 
 
+class DataDirFormatError(MilvusLiteError):
+    """data_dir is a regular file, e.g. a milvus-lite 2.x .db file."""
+
+
 # ── Phase 9.3 — index lifecycle ─────────────────────────────────────
 
 
