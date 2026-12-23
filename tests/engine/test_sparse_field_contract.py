@@ -220,6 +220,40 @@ def test_unproduced_function_output_flag_is_invalid(make_collection):
         make_collection(schema=schema)
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("operation", ["delete", "replace"])
+def test_bm25_segment_statistics_exclude_invisible_rows(col, warm, operation):
+    col.insert([_row(1, text="beta"), _row(2, text="beta " * 30),
+                _row(3, text="delta", label="other")])
+    col.flush()
+    col._wait_for_bg()
+    if warm:
+        assert len(col.search(["beta"], anns_field="bm25")[0]) == 2
+
+    if operation == "delete":
+        col.delete([2])
+    else:
+        col.insert([_row(2, text="gamma")])
+
+    # Only beta and delta remain visible in the original segment.
+    # N=2, df=1, tf=1, dl=avgdl=1, so the expected score is log(2).
+    [hits] = col.search(["beta"], anns_field="bm25")
+    assert [hit["id"] for hit in hits] == [1]
+    assert hits[0]["distance"] == pytest.approx(math.log(2))
+
+
+@pytest.mark.parametrize("flushed", [False, True])
+def test_bm25_scalar_filter_does_not_change_corpus_statistics(col, flushed):
+    col.insert([_row(1, text="beta"), _row(2, text="delta", label="other")])
+    if flushed:
+        col.flush()
+        col._wait_for_bg()
+    [filtered] = col.search(["beta"], anns_field="bm25", expr="label == 'keep'")
+    [all_hits] = col.search(["beta"], anns_field="bm25")
+    assert filtered == all_hits
+    assert filtered[0]["distance"] == pytest.approx(math.log(2))
+
+
 def test_bm25_cache_tracks_index_parameters_and_drop(col):
     col.insert([_row(text="beta beta omega"), _row(2, text="delta")])
     col.flush()
