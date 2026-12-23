@@ -9,6 +9,7 @@ well-known keys:
     index_type      → IndexSpec.index_type ("HNSW" / "BRUTE_FORCE" / ...)
     metric_type     → IndexSpec.metric_type ("COSINE" / "L2" / "IP")
     params          → JSON-encoded dict, becomes IndexSpec.build_params
+    M, efConstruction → HNSW build settings flattened by IndexParams.add_index()
 
 We accept any other keys but ignore them — pymilvus may emit
 ``index_name`` or ``mmap.enabled`` etc. that have no MilvusLite
@@ -63,6 +64,18 @@ def kv_pairs_to_index_params_dict(extra_params: Iterable) -> dict:
             build_params = {}
     else:
         build_params = {}
+
+    # IndexParams.add_index() can flatten build parameters into extra_params.
+    # Keep explicit values from the nested JSON when both forms are present.
+    if index_type.upper() in ("HNSW", "HNSW_SQ"):
+        for key in ("M", "efConstruction"):
+            if key in kv and key not in build_params:
+                try:
+                    build_params[key] = int(kv[key])
+                except ValueError as exc:
+                    raise SchemaValidationError(
+                        f"create_index expects an integer for {key}"
+                    ) from exc
 
     raw_search = kv.get("search_params")
     if raw_search:
