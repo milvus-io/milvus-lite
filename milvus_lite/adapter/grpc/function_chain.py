@@ -71,8 +71,8 @@ def prepare_search_function_chain(
 
 
 def hit_score_for_chain(hit: dict, metric_type: str) -> float:
-    distance = hit["distance"]
-    return -distance if metric_type.upper() == "BM25" else distance
+    """Collection.search already returns the public score, including for BM25."""
+    return hit["distance"]
 
 
 def _project_entity(

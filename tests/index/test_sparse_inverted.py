@@ -57,7 +57,7 @@ class TestSparseInvertedIndex:
         assert 1 not in valid_ids  # doc 1 doesn't have "hello"
 
         # Distance is negative BM25 score (smaller = more similar)
-        assert dists[0, 0] < dists[0, 1]  # best match first
+        assert dists[0, 0] < dists[0, 1] < 0  # best match first
 
     def test_empty_index(self):
         idx = SparseInvertedIndex()
@@ -485,8 +485,8 @@ class TestBM25EndToEnd:
             assert results[0][0]["id"] == 1  # "python" → doc 1
             assert results[1][0]["id"] == 2  # "java" → doc 2
 
-    def test_distance_is_negative_score(self):
-        """BM25 distance is negative score (smaller = more relevant)."""
+    def test_collection_returns_positive_bm25_score(self):
+        """The collection converts the internal distance back to a score."""
         with tempfile.TemporaryDirectory() as d, closing(
             self._make_collection(d)
         ) as col:
@@ -498,5 +498,4 @@ class TestBM25EndToEnd:
                 metric_type="BM25",
                 anns_field="sparse_emb",
             )
-            dist = results[0][0]["distance"]
-            assert dist < 0  # negative BM25 score
+            assert results[0][0]["distance"] > 0

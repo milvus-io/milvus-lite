@@ -127,7 +127,7 @@ def test_bm25_search_text_query(milvus_client):
 
 
 def test_bm25_search_relevance_ordering(milvus_client):
-    """BM25 results should be ordered by relevance (distance ascending = score descending)."""
+    """PyMilvus returns positive BM25 scores, most relevant first."""
     name = _setup_loaded(milvus_client)
 
     query = "python"
@@ -137,9 +137,10 @@ def test_bm25_search_relevance_ordering(milvus_client):
         search_params={"metric_type": "BM25"},
         limit=10, output_fields=["text"],
     )
-    # Distances should be sorted ascending (= BM25 scores descending)
-    distances = [h["distance"] for h in results[0]]
-    assert distances == sorted(distances)
+    scores = [hit["distance"] for hit in results[0]]
+    assert len(scores) == 4
+    assert scores[0] > scores[-1] > 0
+    assert scores == sorted(scores, reverse=True)
 
     milvus_client.drop_collection(name)
 

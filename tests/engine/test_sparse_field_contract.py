@@ -90,7 +90,20 @@ def test_search_metric_is_resolved_from_target_field(col, indexed, explicit, fie
         assert [hit["distance"] for hit in hits] == pytest.approx([1.0, 0.5])
     else:
         assert [hit["id"] for hit in hits] == [1]
-        assert hits[0]["distance"] < 0  # Preserve the existing BM25 public sign.
+        assert hits[0]["distance"] > 0
+
+
+def test_bm25_range_uses_public_scores(col):
+    col.insert([_row(text="beta beta"), _row(2, text="beta delta")])
+    [hits] = col.search(["beta"], anns_field="bm25", top_k=2)
+    high, low = [hit["distance"] for hit in hits]
+    assert high > low > 0
+
+    # The lower bound is exclusive, the upper bound inclusive.
+    [bounded] = col.search(["beta"], anns_field="bm25", top_k=2,
+                           radius=low, range_filter=high)
+    assert [hit["id"] for hit in bounded] == [1]
+    assert bounded[0]["distance"] == high
 
 
 @pytest.mark.parametrize("field,metric,queries", [
@@ -219,7 +232,7 @@ def test_bm25_cache_tracks_index_parameters_and_drop(col):
     _index(col, "bm25", "BM25", bm25_k1=3.0, bm25_b=0.0)
     col.load()
     # N=2, df=1, tf=2, dl=3, avgdl=2, k1=3, b=0.
-    assert score() == pytest.approx(-math.log(2.0) * 8.0 / 5.0)
+    assert score() == pytest.approx(math.log(2.0) * 8.0 / 5.0)
     assert score() != pytest.approx(before)
     col.release()
     col.drop_index("bm25")
@@ -336,7 +349,7 @@ def test_ip_and_bm25_indexes_remain_independent(make_collection, state):
     bm25_score = math.log(2.0) * 5.0 / (2.0 + 1.5 * (0.25 + 0.75 * 3.0 / 2.0))
     for hits in results["bm25"]:
         assert [hit["id"] for hit in hits] == [1]
-        assert hits[0]["distance"] == pytest.approx(-bm25_score)
+        assert hits[0]["distance"] == pytest.approx(bm25_score)
 
 
 def test_sparse_nullable_and_defaults_survive_flush_and_reopen(make_collection):

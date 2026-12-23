@@ -2401,7 +2401,7 @@ def _apply_range_filter(
 
     Milvus range search semantics:
         L2: range_filter <= distance < radius
-        IP/COSINE: radius < score <= range_filter
+        IP/COSINE/BM25: radius < score <= range_filter
 
     Either bound can be None (no bound on that side).
     After filtering, truncates to *limit* hits per query.
@@ -2412,7 +2412,7 @@ def _apply_range_filter(
         filtered = []
         for hit in query_hits:
             d = _internal_distance_to_milvus_distance(hit["distance"], metric)
-            if metric in {"IP", "COSINE"}:
+            if metric in {"IP", "COSINE", "BM25"}:
                 if radius is not None and not (d > radius):
                     continue
                 if range_filter is not None and not (d <= range_filter):
@@ -2445,7 +2445,7 @@ def _internal_distance_to_milvus_distance(distance: float, metric_type: str) -> 
     """Map the engine's smaller-is-better distance to Milvus public semantics."""
     if metric_type == "COSINE":
         return 1.0 - distance
-    if metric_type == "IP":
+    if metric_type in {"IP", "BM25"}:
         return -distance
     if metric_type == "L2":
         return distance * distance

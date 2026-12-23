@@ -257,10 +257,10 @@ Preserve the current weighted-query BM25 formula, configurable `k1` and `b`, and
 source-local statistics. Fixing global BM25 statistics is independent work.
 Field-aware text preparation feeds TF dictionaries to this existing formula.
 
-Keep score-sign conversion separate from this change: the index returns negative
-scores for both modes; the Engine currently exposes positive IP and negative BM25
-distances. Existing BM25 fusion helpers account for that sign. Do not change BM25
-public score signs incidentally or negate IP a second time in HybridSearch.
+Both sparse indexes negate scores internally so smaller distances sort first.
+The Engine converts those distances back to IP and BM25 scores for range
+filtering and public results. Hybrid search and function chains consume the
+returned scores directly. Higher scores indicate better matches.
 
 ## 5. Storage and lifecycle
 
