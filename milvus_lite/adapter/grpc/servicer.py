@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import json
+import time
 from typing import TYPE_CHECKING
 
 import grpc
@@ -117,6 +118,15 @@ def _extract_time_fields(pairs) -> str | None:
 _hit_score_for_chain = hit_score_for_chain
 
 
+def _current_timestamp() -> int:
+    """Wall-clock time in Milvus hybrid timestamp format.
+
+    The physical milliseconds sit above an 18-bit logical counter. Lite has
+    no MVCC snapshots, so the value only satisfies the client protocol.
+    """
+    return int(time.time() * 1000) << 18
+
+
 class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
     """Maps Milvus RPCs onto MilvusLite engine calls.
 
@@ -175,6 +185,12 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
         return milvus_pb2.GetVersionResponse(
             status=common_pb2.Status(code=_SUCCESS, reason=""),
             version=f"milvus_lite-{get_version()}",
+        )
+
+    def AllocTimestamp(self, request, context):
+        return milvus_pb2.AllocTimestampResponse(
+            status=common_pb2.Status(**success_status_kwargs()),
+            timestamp=_current_timestamp(),
         )
 
     def CheckHealth(self, request, context):
@@ -517,6 +533,7 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                     projection_plan, col.schema, include_primary=True
                 )) if output_fields is not None else [],
                 primary_field_name=col._pk_name,
+                session_ts=_current_timestamp(),
             )
         except MilvusLiteError as e:
             return milvus_pb2.QueryResults(
@@ -707,6 +724,7 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                 status=common_pb2.Status(**success_status_kwargs()),
                 results=result_data,
                 collection_name=col.name,
+                session_ts=_current_timestamp(),
             )
         except MilvusLiteError as e:
             return milvus_pb2.SearchResults(
