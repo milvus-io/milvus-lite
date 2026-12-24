@@ -30,6 +30,7 @@ import math
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -182,6 +183,18 @@ def _strip_injected_output_fields(
     return stripped
 
 
+def _serialized_write(method):
+    """Keep a single writer from sequence allocation through any flush."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._write_lock:
+            if self._bg_closed:
+                raise RuntimeError(f"Collection {self._name!r} is closed")
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class Collection:
     """A single Collection — schema + WAL + MemTable + Manifest + DeltaIndex.
 
@@ -259,6 +272,10 @@ class Collection:
 
         # ── 5. compaction manager ───────────────────────────────
         self._compaction_mgr = CompactionManager(data_dir, schema)
+
+        # upsert calls insert, and close calls flush. Take this lock before
+        # _maintenance_lock. Readers and background workers never acquire it.
+        self._write_lock = threading.RLock()
 
         # Maintenance lock serializes mutations to manifest, segment
         # cache, and delta_index between the user thread (flush) and
@@ -347,6 +364,7 @@ class Collection:
 
     # ── public API ──────────────────────────────────────────────
 
+    @_serialized_write
     def insert(
         self,
         records: List[dict],
@@ -456,6 +474,7 @@ class Collection:
         ordered_pks.sort(key=lambda x: x[0])
         return [pk for _, pk in ordered_pks]
 
+    @_serialized_write
     def upsert(
         self,
         records: List[dict],
@@ -534,7 +553,7 @@ class Collection:
             return None
 
         # 2. Segments
-        seg_snap, delta_snap = self._read_snapshot()
+        seg_snap, delta_snap, _ = self._read_snapshot()
         best_seq = -1
         best_segment = None
         best_row_idx = -1
@@ -556,6 +575,7 @@ class Collection:
 
         return None
 
+    @_serialized_write
     def delete(
         self,
         pks: List[Any],
@@ -637,7 +657,7 @@ class Collection:
         compiled_filter = self._compile_filter(expr, timezone=timezone) if expr else None
         # Snapshot tombstones so the bg worker's gc_below doesn't
         # invalidate entries we rely on during this read.
-        seg_snap, delta_snap = self._read_snapshot()
+        seg_snap, delta_snap, mt = self._read_snapshot()
 
         out: List[dict] = []
 
@@ -645,10 +665,10 @@ class Collection:
             rec: Optional[dict] = None
 
             # Step 1: live insert in MemTable.
-            mt_rec = self._memtable.get(pk, partition_filter=partition_filter)
+            mt_rec = mt.get(pk, partition_filter=partition_filter)
             if mt_rec is not None:
                 rec = mt_rec
-            elif self._memtable.is_locally_deleted(pk):
+            elif mt.is_locally_deleted(pk):
                 # Step 2: live tombstone shadows any segment hit.
                 continue
             else:
@@ -818,11 +838,11 @@ class Collection:
                 )
             compiled_filter = self._compile_filter(expr, timezone=timezone) if expr else None
             indexed_filter_plan = self._indexed_filter_plan(compiled_filter)
-            seg_snap, delta_snap = self._read_snapshot()
+            seg_snap, delta_snap, mt = self._read_snapshot()
             raw_results = execute_search_with_index(
                 query_vectors=q_arr,
                 segments=seg_snap,
-                memtable=self._memtable,
+                memtable=mt,
                 delta_index=delta_snap,
                 top_k=effective_top_k,
                 metric_type=metric_type,
@@ -1024,8 +1044,8 @@ class Collection:
 
         # Read snapshot — keeps segment cache and tombstones from crossing
         # compaction / tombstone-GC generations.
-        seg_snapshot, delta_snap = self._read_snapshot()
-        mt_deletes = self._memtable.delete_index_snapshot()
+        seg_snapshot, delta_snap, mt = self._read_snapshot()
+        mt_deletes = mt.delete_index_snapshot()
 
         # ── Build global pk→best_seq map for cross-segment dedup ──
         global_pk_seq: Dict[Any, int] = {}
@@ -1038,7 +1058,7 @@ class Collection:
                 if pk not in global_pk_seq or seq > global_pk_seq[pk]:
                     global_pk_seq[pk] = seq
         # Resolve versions by sequence, not by physical source order.
-        for pk, (_, _, seq) in self._memtable.pk_index_snapshot():
+        for pk, (_, _, seq) in mt.pk_index_snapshot():
             global_pk_seq[pk] = max(seq, global_pk_seq.get(pk, -1))
 
         # ── Per-segment search (cached indexes) ──────────────────
@@ -1102,7 +1122,6 @@ class Collection:
                     )
 
         # ── Memtable search (rebuilt each time — small + mutable) ─
-        mt = self._memtable
         mt_pks: list = []
         mt_sparse: list = []
         mt_refs: list = []
@@ -1285,11 +1304,11 @@ class Collection:
         )
         indexed_filter_plan = self._indexed_filter_plan(compiled_filter)
 
-        seg_snap, delta_snap = self._read_snapshot()
+        seg_snap, delta_snap, mt = self._read_snapshot()
 
         all_pks, all_seqs, _all_vectors, all_rec_sources, filter_mask = assemble_candidates(
             segments=seg_snap,
-            memtable=self._memtable,
+            memtable=mt,
             vector_field=self._vector_name,
             partition_names=partition_names,
             filter_compiled=compiled_filter,
@@ -1306,7 +1325,7 @@ class Collection:
         # mutate the live DeltaIndex after candidate assembly starts.
         mask = build_valid_mask(
             all_pks, all_seqs, delta_snap,
-            filter_mask=filter_mask, memtable=self._memtable,
+            filter_mask=filter_mask, memtable=mt,
         )
 
         # Deferred materialization: only materialize records that pass the mask.
@@ -1408,6 +1427,7 @@ class Collection:
             or self._database_properties.get("timezone")
         )
 
+    @_serialized_write
     def flush(self) -> None:
         """Force a synchronous flush of the current MemTable.
 
@@ -1419,6 +1439,7 @@ class Collection:
 
     # ── partition CRUD (Phase 9.1) ──────────────────────────────
 
+    @_serialized_write
     def create_partition(self, partition_name: str) -> None:
         """Create a new partition.
 
@@ -1441,6 +1462,7 @@ class Collection:
         )
         os.makedirs(partition_dir, exist_ok=True)
 
+    @_serialized_write
     def drop_partition(self, partition_name: str) -> None:
         """Drop a partition and remove all its on-disk files.
 
@@ -1852,7 +1874,7 @@ class Collection:
         pk_chunks: List[List[Any]] = []
         seq_chunks: List[np.ndarray] = []
 
-        seg_snap, delta_snap = self._read_snapshot()
+        seg_snap, delta_snap, mt = self._read_snapshot()
 
         for seg in seg_snap:
             if partition_names is not None and seg.partition not in partition_names:
@@ -1862,7 +1884,7 @@ class Collection:
             pk_chunks.append(list(seg.pks))
             seq_chunks.append(seg.seqs)
 
-        mt_pks, mt_seqs, _vecs, _records = self._memtable.to_search_arrays(
+        mt_pks, mt_seqs, _vecs, _records = mt.to_search_arrays(
             vector_field=self._vector_name,
             partition_names=partition_names,
         )
@@ -1881,7 +1903,7 @@ class Collection:
         from milvus_lite.search.bitmap import build_valid_mask
         mask = build_valid_mask(
             all_pks, all_seqs, delta_snap,
-            memtable=self._memtable,
+            memtable=mt,
         )
         return int(mask.sum())
 
@@ -1963,9 +1985,9 @@ class Collection:
         frozen_wal = self._wal
         new_wal_number = frozen_wal.number + 1
 
-        self._memtable = MemTable(self._schema)
+        new_memtable = MemTable(self._schema)
         wal_dir = os.path.join(self._data_dir, "wal")
-        self._wal = WAL(
+        new_wal = WAL(
             wal_dir=wal_dir,
             wal_data_schema=self._wal_data_schema,
             wal_delta_schema=self._wal_delta_schema,
@@ -1977,6 +1999,8 @@ class Collection:
         # (even for small newly-flushed segments) is deferred to the bg
         # worker so insert latency is bounded by parquet/manifest IO only.
         with self._maintenance_lock:
+            # Publish the rotation and the refreshed segments together to readers.
+            self._memtable, self._wal = new_memtable, new_wal
             execute_flush(
                 frozen_memtable=frozen_memtable,
                 frozen_wal=frozen_wal,
@@ -2012,9 +2036,10 @@ class Collection:
         """
         # Submitting a no-op future and waiting on it forces serial
         # draining through the single-threaded executor.
-        if self._bg_closed:
-            return
-        fut = self._bg_executor.submit(lambda: None)
+        with self._write_lock:
+            if self._bg_closed:
+                return
+            fut = self._bg_executor.submit(lambda: None)
         fut.result(timeout=timeout)
 
     def _bg_compact_and_index(self) -> None:
@@ -2150,8 +2175,8 @@ class Collection:
         with self._maintenance_lock:
             return tuple(self._segment_cache.values())
 
-    def _read_snapshot(self) -> Tuple[Tuple["Segment", ...], Any]:
-        """Return a consistent read snapshot of segments and tombstones.
+    def _read_snapshot(self) -> Tuple[Tuple["Segment", ...], Any, MemTable]:
+        """Pin the MemTable with its matching segments and tombstones.
 
         Compaction can replace segment files and then GC tombstones that
         are no longer needed by the new segment generation. Readers must
@@ -2162,6 +2187,7 @@ class Collection:
             return (
                 tuple(self._segment_cache.values()),
                 self._delta_index.frozen_copy(),
+                self._memtable,
             )
 
     def _refresh_segment_cache(self) -> None:
@@ -2295,18 +2321,13 @@ class Collection:
         in-flight background compaction/index tasks, then shuts down
         the background executor.
         """
-        if self._memtable.size() > 0:
-            self._trigger_flush()
-            # _trigger_flush creates a new empty WAL; clean it up too
-            self._wal.close_and_delete()
-        else:
-            # Even an empty MemTable needs WAL cleanup so we don't leave
-            # an empty wal file behind.
-            self._wal.close_and_delete()
+        with self._write_lock:
+            if not self._bg_closed:
+                self.flush()
+                self._wal.close_and_delete()
+                self._bg_closed = True
 
-        # Drain background tasks so manifest / cache / index state
-        # are all committed before the Collection is considered closed.
-        self._bg_closed = True
+        # Concurrent close callers must all wait for the worker to finish.
         self._bg_executor.shutdown(wait=True)
 
     # ── introspection ───────────────────────────────────────────
