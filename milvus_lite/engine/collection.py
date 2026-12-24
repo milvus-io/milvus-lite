@@ -264,6 +264,9 @@ class Collection:
         # cache, and delta_index between the user thread (flush) and
         # the background worker (compaction + index build).
         self._maintenance_lock: threading.RLock = threading.RLock()
+        # Serialize release with individual background index builds without
+        # holding the maintenance lock during a slow build or waiting for one.
+        self._bg_index_lock = threading.Lock()
         # Single-threaded executor for background compaction + index
         # build. Insert returns as soon as data is persisted; heavy
         # work happens off the user thread.
@@ -1777,7 +1780,7 @@ class Collection:
         No-op if there's no IndexSpec (such collections never enter
         the released state — see Collection.__init__ for the rationale).
         """
-        with self._maintenance_lock:
+        with self._bg_index_lock, self._maintenance_lock:
             for seg in self._segment_cache.values():
                 seg.release_index()
             if not self._index_specs:
@@ -2082,8 +2085,12 @@ class Collection:
                     else spec.field_name in seg.indexes
                 )
                 if not has_index:
-                    self._build_or_load_segment_index(seg, spec)
-                    built += 1
+                    with self._bg_index_lock:
+                        # release() may have cleared the indexes since the snapshot.
+                        if self._load_state != "loaded":
+                            return built
+                        self._build_or_load_segment_index(seg, spec)
+                        built += 1
         return built
 
     def _cleanup_orphan_index_files(self) -> None:
