@@ -1,7 +1,8 @@
 """DB registry serialization and durable metadata failure regression tests."""
-from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
@@ -108,25 +109,85 @@ def test_alias_updates(tmp_path, schema):
         assert json.loads((tmp_path / "aliases.json").read_text()) == {}
 
 
-@pytest.mark.parametrize("operation", ["create", "alter", "drop"])
-def test_alias_failure(tmp_path, schema, operation):
+@pytest.mark.parametrize(("operation", "args"), [
+    ("create_alias", ("docs", "new")),
+    ("alter_alias", ("other", "alias")),
+    ("drop_alias", ("alias",)),
+    ("rename_collection", ("docs", "renamed")),
+    ("drop_collection", ("docs",)),
+])
+def test_alias_failure(tmp_path, schema, operation, args):
+    replace = os.replace
+
+    def fail_alias_write(src, dst):
+        if os.path.basename(dst) == "aliases.json":
+            raise OSError("injected")
+        return replace(src, dst)
+
     with MilvusLite(str(tmp_path)) as db:
         db.create_collection("docs", schema)
         db.create_collection("other", schema)
         db.create_alias("docs", "alias")
         before = (tmp_path / "aliases.json").read_text()
-        with patch("milvus_lite.db.os.replace", side_effect=OSError("injected")):
+        with patch("milvus_lite.db.os.replace", fail_alias_write):
             with pytest.raises(OSError, match="injected"):
-                if operation == "create":
-                    db.create_alias("docs", "new")
-                elif operation == "alter":
-                    db.alter_alias("other", "alias")
-                else:
-                    db.drop_alias("alias")
+                getattr(db, operation)(*args)
+        assert db.list_collections() == ["docs", "other"]
+        schema_file = tmp_path / "collections" / "docs" / "schema.json"
+        assert json.loads(schema_file.read_text())["collection_name"] == "docs"
         assert db.list_aliases() == ["alias"]
         assert db.resolve_collection_name("alias") == "docs"
         assert (tmp_path / "aliases.json").read_text() == before
         assert not (tmp_path / "aliases.json.tmp").exists()
+    with MilvusLite(str(tmp_path)) as db:
+        assert db.get_collection("alias") is db.get_collection("docs")
+
+
+def test_interrupted_rollback_cannot_rebind_alias(tmp_path, schema):
+    (tmp_path / "aliases.json").write_text('{"current": "docs"}')
+    with MilvusLite(str(tmp_path)) as db:
+        with pytest.raises(CollectionAlreadyExistsError):
+            db.create_collection("docs", schema)
+        db.drop_alias("current")
+        db.create_collection("docs", schema)
+
+
+@pytest.mark.parametrize(("operation", "args"), [
+    ("rename_collection", ("docs", "renamed")),
+    ("drop_collection", ("docs",)),
+    ("truncate_collection", ("docs",)),
+])
+def test_failed_close_stops_old_worker_before_reopen(tmp_path, schema, operation, args):
+    with MilvusLite(str(tmp_path)) as db:
+        old = db.create_collection("docs", schema)
+        with patch.object(old._wal, "close_and_delete", side_effect=OSError("WAL")):
+            with pytest.raises(OSError, match="WAL"):
+                getattr(db, operation)(*args)
+        with pytest.raises(RuntimeError, match="shutdown"):
+            old._bg_executor.submit(lambda: None)
+        db.get_collection("docs").create_partition("after_failure")
+    with MilvusLite(str(tmp_path)) as db:
+        assert db.get_collection("docs").has_partition("after_failure")
+
+
+def test_snapshot_does_not_block_unrelated_collections(tmp_path, schema):
+    waiting, resume = threading.Event(), threading.Event()
+
+    def pause():
+        waiting.set()
+        assert resume.wait(timeout=10)
+
+    with MilvusLite(str(tmp_path)) as db, ThreadPoolExecutor(2) as pool:
+        docs = db.create_collection("docs", schema)
+        other = db.create_collection("other", schema)
+        with patch.object(docs, "_wait_for_bg", pause):
+            snapshot = pool.submit(db.create_snapshot, "docs", "s")
+            try:
+                assert waiting.wait(timeout=5)
+                assert pool.submit(db.get_collection, "other").result(timeout=5) is other
+            finally:
+                resume.set()
+            snapshot.result(timeout=5)
 
 
 def test_close_race(tmp_path, schema):

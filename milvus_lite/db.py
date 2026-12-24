@@ -28,13 +28,16 @@ MemTable / WAL state).
 from __future__ import annotations
 
 import copy
-import threading
 import json
 import os
 import shutil
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional
+import threading
+import uuid
+from contextlib import contextmanager
+from functools import wraps
+from typing import Any, Dict, Iterator, List, Optional
 
 from milvus_lite.engine.collection import Collection
 from milvus_lite.exceptions import (
@@ -67,6 +70,19 @@ SCHEMA_FILENAME = "schema.json"
 ALIASES_FILENAME = "aliases.json"
 DATABASE_PROPERTIES_FILENAME = "database_properties.json"
 DEFAULT_DATABASE_NAME = "default"
+_CollectionKey = tuple[str, str]  # database, collection
+
+
+def _locked(method):
+    """Serialize short metadata operations. Collection I/O reserves names instead."""
+
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            self._check_open()
+            return method(self, *args, **kwargs)
+
+    return locked
 
 
 class MilvusLite:
@@ -93,9 +109,10 @@ class MilvusLite:
     """
 
     def __init__(self, data_dir: str) -> None:
-        # Lock ordering: MilvusLite._lock -> Collection locks. Collection and
-        # its background workers never acquire MilvusLite._lock.
-        self._lock = threading.RLock()
+        # Reserve collection names under the registry lock, then release it
+        # for recovery, snapshot copies and waiting on background workers.
+        self._lock = threading.Condition()
+        self._busy: set[_CollectionKey] = set()
         self._data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
         os.makedirs(self._collections_root(DEFAULT_DATABASE_NAME), exist_ok=True)
@@ -107,82 +124,72 @@ class MilvusLite:
         os.makedirs(self._database_staging_root(), exist_ok=True)
         self._cleanup_database_staging()
 
-        self._collections: Dict[tuple[str, str], Collection] = {}
+        self._collections: Dict[_CollectionKey, Collection] = {}
         self._aliases_by_db: Dict[str, Dict[str, str]] = {}
         self._database_properties_by_db: Dict[str, Dict[str, Any]] = {}
         self._closed = False
 
     # ── public API ──────────────────────────────────────────────
 
+    @_locked
     def create_database(
         self,
         name: str,
         properties: Optional[Dict[str, Any]] = None,
     ) -> None:
-        with self._lock:
-            self._check_open()
-            name = self._normalize_database_name(name)
-            self._validate_database_name(name)
-            if self.has_database(name):
-                raise DatabaseAlreadyExistsError(f"database {name!r} already exists")
+        name = self._normalize_database_name(name)
+        if self.has_database(name):
+            raise DatabaseAlreadyExistsError(f"database {name!r} already exists")
 
-            props = self._normalize_database_properties(properties or {})
-            db_dir = self._database_dir(name)
-            staging_dir = tempfile.mkdtemp(
-                prefix="database-",
-                dir=self._database_staging_root(),
+        props = self._normalize_database_properties(properties or {})
+        db_dir = self._database_dir(name)
+        staging_dir = tempfile.mkdtemp(
+            prefix="database-",
+            dir=self._database_staging_root(),
+        )
+        try:
+            os.makedirs(os.path.join(staging_dir, COLLECTIONS_DIRNAME))
+            self._write_database_properties_file(
+                os.path.join(staging_dir, DATABASE_PROPERTIES_FILENAME),
+                props,
             )
-            try:
-                os.makedirs(os.path.join(staging_dir, COLLECTIONS_DIRNAME))
-                self._write_database_properties_file(
-                    os.path.join(staging_dir, DATABASE_PROPERTIES_FILENAME),
-                    props,
-                )
-                os.rename(staging_dir, db_dir)
-            except BaseException:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                raise
+            os.rename(staging_dir, db_dir)
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
 
-            self._database_properties_by_db[name] = props
+        self._database_properties_by_db[name] = props
 
+    @_locked
     def drop_database(self, name: str) -> None:
-        with self._lock:
-            self._check_open()
-            name = self._normalize_database_name(name)
-            self._validate_database_name(name)
-            if name == DEFAULT_DATABASE_NAME:
-                raise ValueError("cannot drop default database")
-            if not self.has_database(name):
-                raise DatabaseNotFoundError(f"database {name!r} does not exist")
-            if self._database_has_collections(name):
-                raise DatabaseNotEmptyError(f"database {name!r} is not empty")
+        name = self._require_database(name, wait=True)
+        if name == DEFAULT_DATABASE_NAME:
+            raise ValueError("cannot drop default database")
+        if self._database_has_collections(name):
+            raise DatabaseNotEmptyError(f"database {name!r} is not empty")
 
-            for key in [key for key in self._collections if key[0] == name]:
-                self._collections.pop(key).close()
-            shutil.rmtree(self._database_dir(name), ignore_errors=False)
-            self._aliases_by_db.pop(name, None)
-            self._database_properties_by_db.pop(name, None)
+        for key in [key for key in self._collections if key[0] == name]:
+            self._close_collection(key)
+        shutil.rmtree(self._database_dir(name), ignore_errors=False)
+        self._aliases_by_db.pop(name, None)
+        self._database_properties_by_db.pop(name, None)
 
+    @_locked
     def has_database(self, name: str) -> bool:
-        with self._lock:
-            self._check_open()
-            name = self._normalize_database_name(name)
-            self._validate_database_name(name)
-            if name == DEFAULT_DATABASE_NAME:
-                return True
-            return os.path.isdir(self._database_dir(name))
+        name = self._normalize_database_name(name)
+        self._validate_database_name(name)
+        return name == DEFAULT_DATABASE_NAME or os.path.isdir(self._database_dir(name))
 
+    @_locked
     def list_databases(self) -> List[str]:
-        with self._lock:
-            self._check_open()
-            names = [DEFAULT_DATABASE_NAME]
-            root = self._databases_root()
-            if os.path.exists(root):
-                for entry in os.listdir(root):
-                    sub = os.path.join(root, entry)
-                    if os.path.isdir(sub):
-                        names.append(entry)
-            return sorted(names)
+        names = [DEFAULT_DATABASE_NAME]
+        root = self._databases_root()
+        if os.path.exists(root):
+            for entry in os.listdir(root):
+                sub = os.path.join(root, entry)
+                if os.path.isdir(sub):
+                    names.append(entry)
+        return sorted(names)
 
     def create_collection(
         self,
@@ -193,11 +200,8 @@ class MilvusLite:
     ) -> Collection:
         """Create a new Collection. Raises if a Collection with this
         name already exists."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            self._validate_name(name)
-
+        self._validate_name(name)
+        with self._collection_operation(database_name, destination=name) as (database_name, _):
             schema = copy.deepcopy(schema)
             if properties:
                 merged = dict(schema.properties)
@@ -206,11 +210,6 @@ class MilvusLite:
 
             db_properties = self._database_properties(database_name)
             validate_schema(schema, default_properties=db_properties)
-
-            if self.has_collection(name, database_name=database_name):
-                raise CollectionAlreadyExistsError(
-                    f"collection {name!r} already exists"
-                )
 
             col_dir = self._collection_dir(name, database_name)
             os.makedirs(col_dir, exist_ok=False)
@@ -226,8 +225,7 @@ class MilvusLite:
             except BaseException:
                 shutil.rmtree(col_dir, ignore_errors=True)
                 raise
-            self._collections[(database_name, name)] = col
-            return col
+            return self._register(database_name, col)
 
     def get_collection(
         self,
@@ -237,27 +235,25 @@ class MilvusLite:
         """Open an existing Collection. Subsequent calls return the same
         cached instance."""
         with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            name = self.resolve_collection_name(name, database_name=database_name)
-            key = (database_name, name)
+            key = self._collection_key(database_name, name)
             if key in self._collections:
                 return self._collections[key]
-            if not self.has_collection(name, database_name=database_name):
-                raise CollectionNotFoundError(
-                    f"collection {name!r} does not exist"
-                )
 
-            col_dir = self._collection_dir(name, database_name)
-            _name, schema = load_schema(os.path.join(col_dir, SCHEMA_FILENAME))
-            col = Collection(
-                name,
-                col_dir,
-                schema,
-                database_properties=self._database_properties(database_name),
-            )
-            self._collections[key] = col
+        with self._collection_operation(database_name, name) as key:
+            return self._get_or_open(*key)
+
+    def _get_or_open(self, database_name: str, name: str) -> Collection:
+        """Caller owns the collection name, including across cold opens."""
+        with self._lock:
+            col = self._collections.get((database_name, name))
+        if col is not None:
             return col
+        col_dir = self._collection_dir(name, database_name)
+        _, schema = load_schema(os.path.join(col_dir, SCHEMA_FILENAME))
+        col = Collection(
+            name, col_dir, schema, database_properties=self._database_properties(database_name)
+        )
+        return self._register(database_name, col)
 
     def drop_collection(
         self,
@@ -265,27 +261,21 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Close and delete a Collection. No-op if it does not exist."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            name = self.resolve_collection_name(name, database_name=database_name)
-            if not self.has_collection(name, database_name=database_name):
+        with self._collection_operation(database_name, name, missing_ok=True) as key:
+            database_name, name = key
+            if not self._exists(*key):
                 return
-
-            key = (database_name, name)
-            col = self._collections.pop(key, None)
-            if col is not None:
-                col.close()
-
+            self._close_collection(key)
+            # Keep the directory recoverable until alias removal commits.
             col_dir = self._collection_dir(name, database_name)
-            shutil.rmtree(col_dir, ignore_errors=False)
-            aliases = self._aliases(database_name)
-            removed = [alias for alias, target in aliases.items() if target == name]
-            if removed:
-                next_aliases = {a: t for a, t in aliases.items() if t != name}
-                self._persist_aliases(database_name, next_aliases)
-                aliases.clear()
-                aliases.update(next_aliases)
+            staged = os.path.join(self._database_staging_root(), uuid.uuid4().hex)
+            os.rename(col_dir, staged)
+            try:
+                self._retarget_aliases(database_name, name, None)
+            except BaseException:
+                os.rename(staged, col_dir)
+                raise
+            shutil.rmtree(staged)
 
     def rename_collection(
         self,
@@ -294,71 +284,47 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Rename a collection on disk and in the cache."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            old_name = self.resolve_collection_name(old_name, database_name=database_name)
-            if not self.has_collection(old_name, database_name=database_name):
-                raise CollectionNotFoundError(
-                    f"collection {old_name!r} does not exist"
-                )
-            self._validate_name(new_name)
-            if self.has_collection(new_name, database_name=database_name):
-                raise CollectionAlreadyExistsError(
-                    f"collection {new_name!r} already exists"
-                )
-
-            old_key = (database_name, old_name)
-            col = self._collections.pop(old_key, None)
-            if col is not None:
-                col.close()
-
+        self._validate_name(new_name)
+        with self._collection_operation(database_name, old_name, new_name) as key:
+            database_name, old_name = key
+            self._close_collection(key)
             old_dir = self._collection_dir(old_name, database_name)
             new_dir = self._collection_dir(new_name, database_name)
+            _, schema = load_schema(os.path.join(old_dir, SCHEMA_FILENAME))
             os.rename(old_dir, new_dir)
+            try:
+                save_schema(schema, new_name, os.path.join(new_dir, SCHEMA_FILENAME))
+                self._retarget_aliases(database_name, old_name, new_name)
+            except BaseException:
+                os.rename(new_dir, old_dir)
+                save_schema(schema, old_name, os.path.join(old_dir, SCHEMA_FILENAME))
+                raise
 
-            schema_path = os.path.join(new_dir, SCHEMA_FILENAME)
-            _name, schema = load_schema(schema_path)
-            save_schema(schema, new_name, schema_path)
-
-            aliases = self._aliases(database_name)
-            if old_name in aliases.values():
-                next_aliases = {a: new_name if t == old_name else t for a, t in aliases.items()}
-                self._persist_aliases(database_name, next_aliases)
-                aliases.clear()
-                aliases.update(next_aliases)
-
+    @_locked
     def has_collection(
         self,
         name: str,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> bool:
         """True iff a Collection with this name exists on disk."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            name = self.resolve_collection_name(name, database_name=database_name)
-            return os.path.exists(
-                os.path.join(self._collection_dir(name, database_name), SCHEMA_FILENAME)
-            )
+        return self._exists(*self._collection_key(database_name, name))
 
+    @_locked
     def list_collections(
         self,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> List[str]:
         """Return all Collection names in one database, sorted."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            root = self._collections_root(database_name)
-            if not os.path.exists(root):
-                return []
-            names: List[str] = []
-            for entry in os.listdir(root):
-                sub = os.path.join(root, entry)
-                if os.path.isdir(sub) and os.path.exists(os.path.join(sub, SCHEMA_FILENAME)):
-                    names.append(entry)
-            return sorted(names)
+        database_name = self._require_database(database_name, wait=True)
+        root = self._collections_root(database_name)
+        if not os.path.exists(root):
+            return []
+        names: List[str] = []
+        for entry in os.listdir(root):
+            sub = os.path.join(root, entry)
+            if os.path.isdir(sub) and os.path.exists(os.path.join(sub, SCHEMA_FILENAME)):
+                names.append(entry)
+        return sorted(names)
 
     def create_snapshot(
         self,
@@ -368,13 +334,9 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> Dict[str, Any]:
         """Create an immutable manifest snapshot for a collection."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            collection_name = self.resolve_collection_name(
-                collection_name, database_name=database_name
-            )
-            col = self.get_collection(collection_name, database_name=database_name)
+        with self._collection_operation(database_name, collection_name) as key:
+            database_name, collection_name = key
+            col = self._get_or_open(*key)
             col.flush()
             col._wait_for_bg()
 
@@ -406,15 +368,8 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> List[Dict[str, Any]]:
         """List snapshots for a collection."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            collection_name = self.resolve_collection_name(
-                collection_name, database_name=database_name
-            )
-            if not self.has_collection(collection_name, database_name=database_name):
-                raise CollectionNotFoundError(f"collection {collection_name!r} does not exist")
-            return list_snapshot_metadata(self._collection_dir(collection_name, database_name))
+        with self._collection_operation(database_name, collection_name) as (db, name):
+            return list_snapshot_metadata(self._collection_dir(name, db))
 
     def drop_snapshot(
         self,
@@ -423,15 +378,8 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Drop snapshot metadata and release its pinned files."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            collection_name = self.resolve_collection_name(
-                collection_name, database_name=database_name
-            )
-            if not self.has_collection(collection_name, database_name=database_name):
-                raise CollectionNotFoundError(f"collection {collection_name!r} does not exist")
-            drop_snapshot_metadata(self._collection_dir(collection_name, database_name), snapshot_name)
+        with self._collection_operation(database_name, collection_name) as (db, name):
+            drop_snapshot_metadata(self._collection_dir(name, db), snapshot_name)
 
     def restore_snapshot(
         self,
@@ -441,20 +389,10 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> Collection:
         """Restore a snapshot into a new collection in the same database."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            collection_name = self.resolve_collection_name(
-                collection_name, database_name=database_name
-            )
-            self._validate_name(new_collection_name)
-            if not self.has_collection(collection_name, database_name=database_name):
-                raise CollectionNotFoundError(f"collection {collection_name!r} does not exist")
-            if self.has_collection(new_collection_name, database_name=database_name):
-                raise CollectionAlreadyExistsError(
-                    f"collection {new_collection_name!r} already exists"
-                )
-
+        self._validate_name(new_collection_name)
+        with self._collection_operation(
+            database_name, collection_name, new_collection_name
+        ) as (database_name, collection_name):
             src_dir = self._collection_dir(collection_name, database_name)
             dst_dir = self._collection_dir(new_collection_name, database_name)
             snap = load_snapshot(src_dir, snapshot_name)
@@ -494,16 +432,14 @@ class MilvusLite:
             except BaseException:
                 shutil.rmtree(dst_dir, ignore_errors=True)
                 raise
-            self._collections[(database_name, new_collection_name)] = col
-            return col
+            return self._register(database_name, col)
 
     def get_collection_stats(
         self,
         name: str,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> Dict[str, Any]:
-        with self._lock:
-            col = self.get_collection(name, database_name=database_name)
+        col = self.get_collection(name, database_name=database_name)
         return {"row_count": col.num_entities}
 
     def get_partition_stats(
@@ -513,8 +449,7 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> Dict[str, Any]:
         """Return basic stats for one partition."""
-        with self._lock:
-            col = self.get_collection(collection_name, database_name=database_name)
+        col = self.get_collection(collection_name, database_name=database_name)
         return {"row_count": col.partition_num_entities(partition_name)}
 
     def truncate_collection(
@@ -523,24 +458,17 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Delete all data in a collection while preserving schema and aliases."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            name = self.resolve_collection_name(name, database_name=database_name)
-            if not self.has_collection(name, database_name=database_name):
-                raise CollectionNotFoundError(f"collection {name!r} does not exist")
-
+        with self._collection_operation(database_name, name) as key:
+            database_name, name = key
             col_dir = self._collection_dir(name, database_name)
             _schema_name, schema = load_schema(os.path.join(col_dir, SCHEMA_FILENAME))
-            key = (database_name, name)
-            col = self.get_collection(name, database_name=database_name)
+            col = self._get_or_open(*key)
             with col._maintenance_lock:
                 partition_names = col._manifest.list_partitions()
                 index_specs = col._manifest.index_specs
                 schema_version = col._manifest.schema_version
                 was_loaded = col.load_state == "loaded"
-            self._collections.pop(key, None)
-            col.close()
+            self._close_collection(key)
 
             shutil.rmtree(col_dir, ignore_errors=False)
             os.makedirs(col_dir, exist_ok=False)
@@ -561,7 +489,7 @@ class MilvusLite:
             )
             if was_loaded:
                 fresh.load()
-            self._collections[key] = fresh
+            self._register(database_name, fresh)
 
     def alter_collection_properties(
         self,
@@ -571,14 +499,9 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Update mutable collection properties and persist schema.json."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            name = self.resolve_collection_name(name, database_name=database_name)
-            if not self.has_collection(name, database_name=database_name):
-                raise CollectionNotFoundError(f"collection {name!r} does not exist")
-
-            col = self.get_collection(name, database_name=database_name)
+        with self._collection_operation(database_name, name) as key:
+            database_name, name = key
+            col = self._get_or_open(*key)
             col.alter_properties(properties=properties, delete_keys=delete_keys)
             save_schema(
                 col.schema,
@@ -586,16 +509,16 @@ class MilvusLite:
                 os.path.join(self._collection_dir(name, database_name), SCHEMA_FILENAME),
             )
 
+    @_locked
     def describe_database(self, name: str = DEFAULT_DATABASE_NAME) -> Dict[str, Any]:
         """Return metadata for a database."""
-        with self._lock:
-            self._check_open()
-            name = self._require_database(name)
-            return {
-                "name": name,
-                "properties": dict(self._database_properties(name)),
-            }
+        name = self._require_database(name)
+        return {
+            "name": name,
+            "properties": dict(self._database_properties(name)),
+        }
 
+    @_locked
     def alter_database_properties(
         self,
         name: str = DEFAULT_DATABASE_NAME,
@@ -603,28 +526,26 @@ class MilvusLite:
         delete_keys: Optional[List[str]] = None,
     ) -> None:
         """Update database-level default properties."""
-        with self._lock:
-            self._check_open()
-            name = self._require_database(name)
+        name = self._require_database(name, wait=True)
 
-            props = self._database_properties(name)
-            next_props = dict(props)
-            for key in delete_keys or []:
-                next_props.pop(str(key), None)
-            for key, value in (properties or {}).items():
-                next_props[str(key)] = value
-            next_props = self._normalize_database_properties(next_props)
-            if next_props == props:
-                return
+        props = self._database_properties(name)
+        next_props = dict(props)
+        for key in delete_keys or []:
+            next_props.pop(str(key), None)
+        for key, value in (properties or {}).items():
+            next_props[str(key)] = value
+        next_props = self._normalize_database_properties(next_props)
+        if next_props == props:
+            return
 
-            old_timezone = props.get("timezone")
-            self._persist_database_properties(name, next_props)
-            props.clear()
-            props.update(next_props)
-            if old_timezone != props.get("timezone"):
-                for (db_name, _), col in self._collections.items():
-                    if db_name == name:
-                        col._filter_cache.clear()  # noqa: SLF001
+        old_timezone = props.get("timezone")
+        self._persist_database_properties(name, next_props)
+        props.clear()
+        props.update(next_props)
+        if old_timezone != props.get("timezone"):
+            for (db_name, _), col in self._collections.items():
+                if db_name == name:
+                    col._filter_cache.clear()  # noqa: SLF001
 
     def drop_database_properties(
         self,
@@ -632,10 +553,9 @@ class MilvusLite:
         property_keys: Optional[List[str]] = None,
     ) -> None:
         """Delete database-level properties."""
-        with self._lock:
-            self._check_open()
-            self.alter_database_properties(name=name, delete_keys=property_keys or [])
+        self.alter_database_properties(name=name, delete_keys=property_keys or [])
 
+    @_locked
     def create_alias(
         self,
         collection_name: str,
@@ -643,29 +563,22 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Create a collection alias."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            collection_name = self.resolve_collection_name(
-                collection_name, database_name=database_name
+        self._validate_name(alias)
+        database_name, collection_name = self._collection_key(database_name, collection_name, alias)
+        if not self._exists(database_name, collection_name):
+            raise CollectionNotFoundError(
+                f"collection {collection_name!r} does not exist"
             )
-            self._validate_name(alias)
-            if not self.has_collection(collection_name, database_name=database_name):
-                raise CollectionNotFoundError(
-                    f"collection {collection_name!r} does not exist"
-                )
-            if os.path.exists(os.path.join(self._collection_dir(alias, database_name), SCHEMA_FILENAME)):
-                raise CollectionAlreadyExistsError(
-                    f"alias {alias!r} conflicts with an existing collection"
-                )
-            aliases = self._aliases(database_name)
-            if alias in aliases:
-                raise CollectionAlreadyExistsError(f"alias {alias!r} already exists")
-            next_aliases = dict(aliases)
-            next_aliases[alias] = collection_name
-            self._persist_aliases(database_name, next_aliases)
-            aliases.update(next_aliases)
+        if self._exists(database_name, alias):
+            raise CollectionAlreadyExistsError(
+                f"alias {alias!r} conflicts with an existing collection"
+            )
+        aliases = self._aliases(database_name)
+        if alias in aliases:
+            raise CollectionAlreadyExistsError(f"alias {alias!r} already exists")
+        self._persist_aliases(database_name, {**aliases, alias: collection_name})
 
+    @_locked
     def alter_alias(
         self,
         collection_name: str,
@@ -673,84 +586,69 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Point an existing alias at another collection."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            collection_name = self.resolve_collection_name(
-                collection_name, database_name=database_name
+        database_name, collection_name = self._collection_key(database_name, collection_name, alias)
+        aliases = self._aliases(database_name)
+        if alias not in aliases:
+            raise CollectionNotFoundError(f"alias {alias!r} does not exist")
+        if not self._exists(database_name, collection_name):
+            raise CollectionNotFoundError(
+                f"collection {collection_name!r} does not exist"
             )
-            aliases = self._aliases(database_name)
-            if alias not in aliases:
-                raise CollectionNotFoundError(f"alias {alias!r} does not exist")
-            if not self.has_collection(collection_name, database_name=database_name):
-                raise CollectionNotFoundError(
-                    f"collection {collection_name!r} does not exist"
-                )
-            next_aliases = dict(aliases)
-            next_aliases[alias] = collection_name
-            self._persist_aliases(database_name, next_aliases)
-            aliases.update(next_aliases)
+        self._persist_aliases(database_name, {**aliases, alias: collection_name})
 
+    @_locked
     def drop_alias(
         self,
         alias: str,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> None:
         """Drop an alias. No-op if it does not exist, matching drop_collection."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            aliases = self._aliases(database_name)
-            if alias in aliases:
-                next_aliases = dict(aliases)
-                del next_aliases[alias]
-                self._persist_aliases(database_name, next_aliases)
-                del aliases[alias]
+        database_name, _ = self._collection_key(database_name, alias)
+        aliases = self._aliases(database_name)
+        if alias in aliases:
+            next_aliases = dict(aliases)
+            del next_aliases[alias]
+            self._persist_aliases(database_name, next_aliases)
 
+    @_locked
     def describe_alias(
         self,
         alias: str,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> Dict[str, str]:
         """Return alias metadata."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            aliases = self._aliases(database_name)
-            if alias not in aliases:
-                raise CollectionNotFoundError(f"alias {alias!r} does not exist")
-            return {"alias": alias, "collection": aliases[alias]}
+        database_name = self._require_database(database_name)
+        aliases = self._aliases(database_name)
+        if alias not in aliases:
+            raise CollectionNotFoundError(f"alias {alias!r} does not exist")
+        return {"alias": alias, "collection": aliases[alias]}
 
+    @_locked
     def list_aliases(
         self,
         collection_name: Optional[str] = None,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> List[str]:
         """Return aliases, optionally filtered by target collection."""
-        with self._lock:
-            self._check_open()
-            database_name = self._require_database(database_name)
-            aliases = self._aliases(database_name)
-            if collection_name:
-                collection_name = self.resolve_collection_name(
-                    collection_name, database_name=database_name
-                )
-                return sorted(
-                    alias for alias, target in aliases.items()
-                    if target == collection_name
-                )
-            return sorted(aliases)
+        database_name = self._require_database(database_name)
+        aliases = self._aliases(database_name)
+        if collection_name:
+            collection_name = aliases.get(collection_name, collection_name)
+            return sorted(
+                alias for alias, target in aliases.items()
+                if target == collection_name
+            )
+        return sorted(aliases)
 
+    @_locked
     def resolve_collection_name(
         self,
         name: str,
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> str:
         """Resolve a collection alias to its target collection name."""
-        with self._lock:
-            self._check_open()
-            database_name = self._normalize_database_name(database_name)
-            return self._aliases(database_name).get(name, name)
+        database_name = self._normalize_database_name(database_name)
+        return self._aliases(database_name).get(name, name)
 
     def close(self) -> None:
         """Close every cached Collection and release the LOCK.
@@ -759,16 +657,15 @@ class MilvusLite:
         a new one to reopen the data_dir.
         """
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
-            collections = list(self._collections.values())
-            self._collections.clear()
+            self._lock.wait_for(lambda: not self._busy)
+            if self._lock_fd is None:
+                return
             first_error = None
             try:
-                for col in collections:
+                for key in list(self._collections):
                     try:
-                        col.close()
+                        self._close_collection(key)
                     except BaseException as error:
                         if first_error is None:
                             first_error = error
@@ -789,8 +686,7 @@ class MilvusLite:
 
     @property
     def data_dir(self) -> str:
-        with self._lock:
-            return self._data_dir
+        return self._data_dir
 
     @property
     def closed(self) -> bool:
@@ -803,12 +699,88 @@ class MilvusLite:
         if self._closed:
             raise RuntimeError("MilvusLite is closed")
 
-    def _require_database(self, name: Optional[str]) -> str:
+    def _require_database(self, name: Optional[str], *, wait: bool = False) -> str:
         name = self._normalize_database_name(name)
+        if wait:
+            self._lock.wait_for(lambda: all(db != name for db, _ in self._busy))
+        self._check_open()
         self._validate_database_name(name)
-        if not self.has_database(name):
+        if name != DEFAULT_DATABASE_NAME and not os.path.isdir(self._database_dir(name)):
             raise DatabaseNotFoundError(f"database {name!r} does not exist")
         return name
+
+    def _exists(self, database_name: str, name: str) -> bool:
+        col_dir = self._collection_dir(name, database_name)
+        return os.path.exists(os.path.join(col_dir, SCHEMA_FILENAME))
+
+    def _collection_key(
+        self, database_name: str, name: str, destination: Optional[str] = None,
+    ) -> _CollectionKey:
+        # Re-resolve aliases after every wait. Rename/restore reserve both
+        # names together so opposite-direction operations cannot deadlock.
+        while True:
+            database_name = self._require_database(database_name)
+            aliases = self._aliases(database_name)
+            key = (database_name, aliases.get(name, name))
+            if key not in self._busy and (
+                destination is None
+                or (database_name, aliases.get(destination, destination)) not in self._busy
+            ):
+                return key
+            self._lock.wait()
+
+    @contextmanager
+    def _collection_operation(
+        self, database_name: str, name: Optional[str] = None,
+        destination: Optional[str] = None, *, missing_ok: bool = False,
+    ) -> Iterator[_CollectionKey]:
+        """Reserve the source and/or new name without holding the lock during I/O."""
+        with self._lock:
+            if name is None:
+                # Creation reserves just the new name.
+                assert destination is not None
+                key = self._collection_key(database_name, destination)
+            else:
+                key = self._collection_key(database_name, name, destination)
+                if not missing_ok and not self._exists(*key):
+                    raise CollectionNotFoundError(f"collection {key[1]!r} does not exist")
+            database_name = key[0]
+            keys = {key}
+            if destination is not None:
+                aliases = self._aliases(database_name)
+                # Do not rebind a dangling alias if a prior rollback was interrupted.
+                if (
+                    destination in aliases
+                    or self._exists(database_name, destination)
+                    or destination in aliases.values()
+                ):
+                    raise CollectionAlreadyExistsError(f"collection {destination!r} already exists")
+                keys.add((database_name, destination))
+            self._busy.update(keys)
+        try:
+            yield key
+        finally:
+            with self._lock:
+                self._busy.difference_update(keys)
+                self._lock.notify_all()
+
+    def _register(self, database_name: str, col: Collection) -> Collection:
+        with self._lock:
+            self._collections[(database_name, col.name)] = col
+        return col
+
+    def _close_collection(self, key: _CollectionKey) -> None:
+        with self._lock:
+            col = self._collections.pop(key, None)
+        if col is not None:
+            try:
+                col.close()
+            except BaseException:
+                # A failed WAL flush can leave compaction queued. Finish it
+                # before another owner can publish a manifest in this directory.
+                col._bg_closed = True
+                col._bg_executor.shutdown(wait=True)
+                raise
 
     @staticmethod
     def _normalize_database_name(name: Optional[str]) -> str:
@@ -886,21 +858,31 @@ class MilvusLite:
             if isinstance(alias, str) and isinstance(target, str)
         }
 
-    def _save_aliases(self, database_name: str = DEFAULT_DATABASE_NAME) -> None:
-        self._persist_aliases(database_name, self._aliases(database_name))
+    def _retarget_aliases(self, database_name: str, old_name: str, new_name: Optional[str]) -> None:
+        with self._lock:
+            aliases = self._aliases(database_name)
+            if old_name in aliases.values():
+                updated = {
+                    alias: new_name if target == old_name else target
+                    for alias, target in aliases.items()
+                    if target != old_name or new_name is not None
+                }
+                self._persist_aliases(database_name, updated)
 
     def _persist_aliases(self, database_name: str, next_aliases: Dict[str, str]) -> None:
         path = self._aliases_path(database_name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._write_database_properties_file(path, next_aliases)
+        self._aliases_by_db[database_name] = next_aliases
 
     def _database_properties(self, database_name: str) -> Dict[str, Any]:
-        database_name = self._normalize_database_name(database_name)
-        if database_name not in self._database_properties_by_db:
-            self._database_properties_by_db[database_name] = (
-                self._load_database_properties(database_name)
-            )
-        return self._database_properties_by_db[database_name]
+        with self._lock:
+            database_name = self._normalize_database_name(database_name)
+            if database_name not in self._database_properties_by_db:
+                self._database_properties_by_db[database_name] = (
+                    self._load_database_properties(database_name)
+                )
+            return self._database_properties_by_db[database_name]
 
     def _load_database_properties(
         self,
