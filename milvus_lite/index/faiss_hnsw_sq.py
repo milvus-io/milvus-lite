@@ -17,6 +17,7 @@ from typing import Optional, Tuple
 import numpy as np
 import faiss
 
+from milvus_lite.index.faiss_hnsw import _search_filtered_hnsw
 from milvus_lite.index.protocol import VectorIndex
 
 
@@ -116,7 +117,6 @@ class FaissHnswSqIndex(VectorIndex):
 
         params = params or {}
         ef = int(params.get("ef", 64))
-        self._index.hnsw.efSearch = ef
 
         queries_c = np.ascontiguousarray(queries, dtype=np.float32)
 
@@ -129,12 +129,13 @@ class FaissHnswSqIndex(VectorIndex):
             valid_indices = np.flatnonzero(valid_mask).astype(np.int64)
             if valid_indices.size == 0:
                 return result_ids, result_dists
-            sel = faiss.IDSelectorBatch(valid_indices)
-            # SearchParametersHNSW overrides the index-level efSearch.
-            sp = faiss.SearchParametersHNSW(sel=sel, efSearch=ef)
-            faiss_dists, faiss_ids = self._index.search(queries_c, top_k, params=sp)
+            faiss_dists, faiss_ids = _search_filtered_hnsw(
+                self._index, queries_c, top_k, valid_indices, ef,
+            )
         else:
-            faiss_dists, faiss_ids = self._index.search(queries_c, top_k)
+            faiss_dists, faiss_ids = self._index.search(
+                queries_c, top_k, params=faiss.SearchParametersHNSW(efSearch=ef),
+            )
 
         for q in range(nq):
             for j in range(top_k):
