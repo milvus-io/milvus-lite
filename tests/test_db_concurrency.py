@@ -160,12 +160,21 @@ def test_interrupted_rollback_cannot_rebind_alias(tmp_path, schema):
 def test_failed_close_retires_old_writer_before_reopen(tmp_path, schema, operation, args):
     with MilvusLite(str(tmp_path)) as db:
         old = db.create_collection("docs", schema)
+        old.insert([{"id": 0, "vec": [0, 1, 0, 0]}])
+        old.flush()
+        old.create_index("vec", {"index_type": "FLAT", "metric_type": "L2"})
+        old.release()
         with patch.object(old._wal, "close_and_delete", side_effect=OSError("WAL")):
             with pytest.raises(OSError, match="WAL"):
                 getattr(db, operation)(*args)
         with pytest.raises(RuntimeError, match="shutdown"):
             old._bg_executor.submit(lambda: None)
         current = db.get_collection("docs")
+        current.drop_index("vec")
+        # A delayed load must not recreate the discarded index file.
+        with pytest.raises(RuntimeError, match="closed"):
+            old.load()
+        assert not list(tmp_path.rglob("*.vec.flat.idx"))
         current.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
         current.flush()
         # A request holding the old handle must not overwrite the new manifest.
@@ -208,12 +217,13 @@ def test_snapshot_does_not_block_catalog_reads(tmp_path, schema):
                 assert pool.submit(db.get_collection, "other").result(timeout=5) is other
                 assert pool.submit(db.list_collections).result(timeout=5) == ["docs", "other"]
                 assert pool.submit(db.get_collection, "docs").result(timeout=5) is docs
+                assert pool.submit(db.has_collection, "docs").result(timeout=5)
             finally:
                 resume.set()
             snapshot.result(timeout=5)
 
 
-def test_alias_write_does_not_block_other_database(tmp_path, schema):
+def test_alias_write_does_not_block_unrelated_reads(tmp_path, schema):
     writing, resume = threading.Event(), threading.Event()
     replace = os.replace
 
@@ -225,6 +235,7 @@ def test_alias_write_does_not_block_other_database(tmp_path, schema):
 
     with MilvusLite(str(tmp_path)) as db, ThreadPoolExecutor(2) as pool:
         db.create_collection("docs", schema)
+        db.create_collection("unrelated", schema)
         db.create_database("other")
         other = db.create_collection("docs", schema, database_name="other")
         with patch("os.replace", pause):
@@ -232,6 +243,7 @@ def test_alias_write_does_not_block_other_database(tmp_path, schema):
             try:
                 assert writing.wait(timeout=5)
                 assert pool.submit(db.get_collection, "docs", "other").result(timeout=5) is other
+                assert pool.submit(db.has_collection, "unrelated").result(timeout=5)
             finally:
                 resume.set()
             update.result(timeout=5)

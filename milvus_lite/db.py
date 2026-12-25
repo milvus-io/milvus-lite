@@ -238,9 +238,8 @@ class MilvusLite:
         """Open an existing Collection. Subsequent calls return the same
         cached instance."""
         with self._lock:
-            database_name = self._require_database(database_name)
-            key = (database_name, self._aliases(database_name).get(name, name))
-            if not self._busy.get(key) and key in self._collections:
+            key = self._collection_key(database_name, name, read_only=True)
+            if key in self._collections:
                 return self._collections[key]
 
         with self._collection_operation(database_name, name) as key:
@@ -315,7 +314,7 @@ class MilvusLite:
         database_name: str = DEFAULT_DATABASE_NAME,
     ) -> bool:
         """True iff a Collection with this name exists on disk."""
-        return self._exists(*self._collection_key(database_name, name))
+        return self._exists(*self._collection_key(database_name, name, read_only=True))
 
     @_locked
     def list_collections(
@@ -714,6 +713,7 @@ class MilvusLite:
 
     def _collection_key(
         self, database_name: str, name: str, destination: Optional[str] = None,
+        *, read_only: bool = False,
     ) -> _CollectionKey:
         # Re-resolve aliases after every wait. Rename/restore reserve both
         # names together so opposite-direction operations cannot deadlock.
@@ -721,6 +721,9 @@ class MilvusLite:
             database_name = self._require_database(database_name)
             aliases = self._aliases(database_name)
             key = (database_name, aliases.get(name, name))
+            # Readers can use the published aliases while the directory is stable.
+            if read_only and not self._busy.get(key):
+                return key
             if database_name not in self._alias_writes and key not in self._busy and (
                 destination is None
                 or (database_name, aliases.get(destination, destination)) not in self._busy

@@ -1778,6 +1778,7 @@ class Collection:
         machine rolled back to released.
         """
         with self._maintenance_lock:
+            self._check_open()
             if self._load_state == "loaded":
                 return
             self._load_state = "loading"
