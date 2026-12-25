@@ -26,6 +26,7 @@ import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pyarrow as pa
 
 from milvus_lite.constants import ALL_PARTITIONS
@@ -41,6 +42,22 @@ from milvus_lite.schema.types import CollectionSchema
 _PkPos = Tuple[int, int, int]
 # (delete_seq, partition_name)
 _DeleteEntry = Tuple[int, str]
+
+
+def _extract_batch_vectors(col: pa.FixedSizeListArray):
+    """Extract vectors without boxing floats or modifying Arrow buffers."""
+    n, dim = len(col), col.type.list_size
+    is_null = col.is_null().to_numpy(zero_copy_only=False) if col.null_count else None
+    if is_null is not None:
+        # flatten omits null parents; remove parent validity while retaining
+        # the correct child slice, including a nonzero parent offset.
+        col = pa.FixedSizeListArray.from_arrays(
+            col.values.slice(col.offset * dim, n * dim), dim
+        )
+    arr = col.flatten().to_numpy(zero_copy_only=False).astype(
+        np.float32, copy=False
+    ).reshape(n, dim)
+    return arr, is_null
 
 
 class MemTable:
@@ -252,7 +269,8 @@ class MemTable:
 
         pks: List[Any] = []
         seqs: List[int] = []
-        vecs: List[list] = []
+        grouped: Dict[int, List[Tuple[int, int]]] = {}
+        partitions = {}
         row_refs: List[Tuple[int, int]] = []
         table_indices: List[int] = []
         batches: Tuple[pa.RecordBatch, ...] = ()
@@ -269,28 +287,49 @@ class MemTable:
                     offsets.append(offsets[-1] + batch.num_rows)
 
             for pk, (batch_idx, row_idx, seq) in self._pk_index.items():
-                batch = self._insert_batches[batch_idx]
+                batch = batches[batch_idx]
                 if partition_filter is not None:
-                    partition = batch.column("_partition")[row_idx].as_py()
-                    if partition not in partition_filter:
+                    if batch_idx not in partitions:
+                        partitions[batch_idx] = batch.column("_partition").to_pylist()
+                    if partitions[batch_idx][row_idx] not in partition_filter:
                         continue
+                if vector_field is not None:
+                    grouped.setdefault(batch_idx, []).append((len(pks), row_idx))
                 pks.append(pk)
                 seqs.append(seq)
-                if vector_field is not None:
-                    vecs.append(batch.column(vector_field)[row_idx].as_py())
                 row_refs.append((batch_idx, row_idx))
                 if include_table:
                     table_indices.append(offsets[batch_idx] + row_idx)
 
         seqs_arr = np.asarray(seqs, dtype=np.uint64)
-        if vecs:
-            # Handle nullable vectors: replace None with zero vectors
-            has_none = any(v is None for v in vecs)
-            if has_none:
-                dim = next((len(v) for v in vecs if v is not None), 0)
-                zero = [0.0] * dim
-                vecs = [v if v is not None else zero for v in vecs]
-            vectors_arr = np.asarray(vecs, dtype=np.float32)
+        if vector_field is not None and pks:
+            dim = batches[next(iter(grouped))].column(vector_field).type.list_size
+            vectors_arr = np.empty((len(pks), dim), dtype=np.float32)
+            for batch_idx, positions in grouped.items():
+                values, nulls = _extract_batch_vectors(
+                    batches[batch_idx].column(vector_field)
+                )
+                out_idx = np.fromiter(
+                    (o for o, _ in positions), dtype=np.intp, count=len(positions)
+                )
+                row_idx = np.fromiter(
+                    (r for _, r in positions), dtype=np.intp, count=len(positions)
+                )
+                if (
+                    len(positions) == len(values)
+                    and row_idx[0] == 0
+                    and (len(row_idx) == 1 or bool(np.all(row_idx[1:] == row_idx[:-1] + 1)))
+                ):
+                    if out_idx[-1] - out_idx[0] + 1 == len(out_idx):
+                        vectors_arr[out_idx[0]:out_idx[-1] + 1] = values
+                    else:
+                        vectors_arr[out_idx] = values
+                else:
+                    vectors_arr[out_idx] = values[row_idx]
+                if nulls is not None:
+                    null_mask = nulls[row_idx]
+                    if null_mask.any():
+                        vectors_arr[out_idx[null_mask]] = 0.0
         else:
             vectors_arr = np.zeros((0, 0), dtype=np.float32)
 
@@ -299,9 +338,11 @@ class MemTable:
             if not table_indices or not batches:
                 table = self._data_schema.empty_table()
             else:
-                table = pa.Table.from_batches(batches).take(
-                    pa.array(table_indices, type=pa.int64())
-                )
+                table = pa.Table.from_batches(batches)
+                if len(table_indices) != offsets[-1] or any(
+                    index != row for row, index in enumerate(table_indices)
+                ):
+                    table = table.take(pa.array(table_indices, type=pa.int64()))
                 # Drop WAL-only columns to match _data_schema layout.
                 for col_name in ("_partition",):
                     if col_name in table.column_names:
