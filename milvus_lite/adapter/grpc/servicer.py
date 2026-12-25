@@ -276,9 +276,9 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                 names = [name for name in names if name in requested]
             percentages = [
                 100
-                if self._db.get_collection(
+                if self._db.get_load_state(
                     name, database_name=database_name
-                ).load_state == "loaded"
+                ) == "loaded"
                 else 0
                 for name in names
             ]

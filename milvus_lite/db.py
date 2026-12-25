@@ -34,7 +34,7 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional
 
-from milvus_lite.engine.collection import Collection
+from milvus_lite.engine.collection import Collection, initial_load_state
 from milvus_lite.exceptions import (
     CollectionAlreadyExistsError,
     CollectionNotFoundError,
@@ -247,6 +247,29 @@ class MilvusLite:
         )
         self._collections[key] = col
         return col
+
+    def get_load_state(
+        self,
+        name: str,
+        database_name: str = DEFAULT_DATABASE_NAME,
+    ) -> str:
+        """Return a Collection's load state ("loaded" / "loading" / "released").
+
+        A Collection that is not open yet stays closed: opening one loads its
+        segments and starts a worker thread, so its state comes from the
+        manifest instead."""
+        self._check_open()
+        database_name = self._require_database(database_name)
+        name = self.resolve_collection_name(name, database_name=database_name)
+        col = self._collections.get((database_name, name))
+        if col is not None:
+            return col.load_state
+        if not self.has_collection(name, database_name=database_name):
+            raise CollectionNotFoundError(
+                f"collection {name!r} does not exist"
+            )
+        manifest = Manifest.load(self._collection_dir(name, database_name))
+        return initial_load_state(manifest.index_specs)
 
     def drop_collection(
         self,

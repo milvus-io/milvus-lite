@@ -102,6 +102,11 @@ if False:  # TYPE_CHECKING
 _SegmentKey = Tuple[str, str]
 
 
+def initial_load_state(index_specs: Dict[str, IndexSpec]) -> str:
+    """Load state of a Collection right after it is opened."""
+    return "released" if index_specs else "loaded"
+
+
 def _validate_scalar_index_request(dtype: DataType, index_type: str) -> None:
     if index_type not in KNOWN_SCALAR_INDEX_TYPES:
         raise SchemaValidationError(
@@ -303,7 +308,7 @@ class Collection:
         #   - Collections WITHOUT any IndexSpec auto-load on construction
         #   - Collections WITH IndexSpecs start as released; user must load()
         self._index_specs: Dict[str, IndexSpec] = dict(self._manifest.index_specs)
-        self._load_state: str = "loaded" if not self._index_specs else "released"
+        self._load_state: str = initial_load_state(self._index_specs)
 
         # ── 8. auto_id support (Phase 15) ──────────────────────────
         pk_field = get_primary_field(schema)
