@@ -634,3 +634,109 @@ def test_max_seq_mixed_insert_delete(mt, wal_data_schema, wal_delta_schema):
     ]))
     mt.apply_delete(delete_batch(wal_delta_schema, ["b"], seq=10))
     assert mt.max_seq == 10
+
+
+@pytest.mark.parametrize("nulls", [[False, True, False], [True, True, True]])
+def test_snapshot_nullable_slice(mt, wal_data_schema, nulls):
+    import numpy as np
+    values = np.arange(10, dtype=np.float32)
+    col = pa.FixedSizeListArray.from_arrays(
+        pa.array(values), 2, mask=pa.array([False] + nulls + [False])
+    )
+    batch = insert_batch(wal_data_schema, [
+        (i, "p", str(i), [0., 0.], "") for i in range(5)
+    ])
+    batch = batch.set_column(batch.schema.get_field_index("vec"), "vec", col).slice(1, 3)
+    before = values.copy()
+    mt.apply_insert(batch)
+    pks, seqs, vectors, refs, table = mt.to_search_snapshot("vec", include_table=True)
+    expected = before.reshape(5, 2)[1:4].copy()
+    expected[nulls] = 0
+    np.testing.assert_array_equal(vectors, expected)
+    np.testing.assert_array_equal(values, before)
+    assert pks == table["id"].to_pylist() == ["1", "2", "3"]
+    assert seqs.tolist() == [1, 2, 3]
+    assert refs == [(0, 0), (0, 1), (0, 2)]
+
+
+def test_snapshot_upsert_delete_alignment(mt, wal_data_schema, wal_delta_schema):
+    mt.apply_insert(insert_batch(wal_data_schema, [
+        (1, "p", "a", [1., 1.], ""),
+        (2, "q", "b", [2., 2.], ""),
+        (3, "p", "c", [3., 3.], ""),
+    ]))
+    _, _, _, _, identity = mt.to_search_snapshot("vec", include_table=True)
+    original = mt._insert_batches[0].column("vec")
+    assert identity["vec"].chunk(0).values.buffers()[1].address == original.values.buffers()[1].address
+    mt.apply_insert(insert_batch(wal_data_schema, [
+        (4, "p", "a", [4., 4.], ""),
+        (5, "q", "d", [5., 5.], ""),
+    ]))
+    mt.apply_delete(delete_batch(wal_delta_schema, ["c"], 6))
+    for partitions, expected in [(None, ["a", "b", "d"]), (["p"], ["a"]), ([], [])]:
+        pks, seqs, vectors, refs, table = mt.to_search_snapshot(
+            "vec", partitions, include_table=True
+        )
+        assert pks == expected == table["id"].to_pylist()
+        assert seqs.tolist() == table["_seq"].to_pylist()
+        assert vectors.tolist() == table["vec"].to_pylist()
+        assert [mt.materialize_row(*ref)["id"] for ref in refs] == pks
+
+
+def test_extract_empty_vectors():
+    from milvus_lite.storage.memtable import _extract_batch_vectors
+    arr, mask = _extract_batch_vectors(pa.array([], type=pa.list_(pa.float32(), 2)))
+    assert arr.shape == (0, 2)
+    assert mask is None
+
+
+def test_snapshot_traced_heap():
+    import numpy as np
+    import tracemalloc
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=384),
+    ])
+    mt = MemTable(schema)
+    n = 15000
+    batch = pa.RecordBatch.from_pydict({
+        "_seq": range(n), "_partition": ["p"] * n,
+        "id": [str(i) for i in range(n)],
+        "vec": pa.FixedSizeListArray.from_arrays(
+            pa.array(np.ones(n * 384, dtype=np.float32)), 384
+        ),
+    }, schema=build_wal_data_schema(schema))
+    mt.apply_insert(batch)
+    tracemalloc.start()
+    try:
+        snapshot = mt.to_search_snapshot("vec", include_table=True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert snapshot[2].shape == (n, 384)
+    assert peak < 40_000_000
+
+
+def test_snapshot_arrow_null_list_and_no_vector_field(mt, wal_data_schema):
+    import numpy as np
+    col = pa.array([None, [1.0, 2.0], None], type=pa.list_(pa.float32(), 2))
+    batch = insert_batch(wal_data_schema, [
+        (i, "p", str(i), [0., 0.], "") for i in range(3)
+    ])
+    batch = batch.set_column(batch.schema.get_field_index("vec"), "vec", col)
+    mt.apply_insert(batch)
+
+    pks, seqs, vectors, refs, table = mt.to_search_snapshot("vec", include_table=True)
+    np.testing.assert_array_equal(
+        vectors, np.array([[0.0, 0.0], [1.0, 2.0], [0.0, 0.0]], dtype=np.float32)
+    )
+    assert pks == table["id"].to_pylist() == ["0", "1", "2"]
+    assert seqs.tolist() == [0, 1, 2]
+    assert refs == [(0, 0), (0, 1), (0, 2)]
+
+    pks2, seqs2, vectors2, refs2, table2 = mt.to_search_snapshot(None, include_table=True)
+    assert vectors2.shape == (0, 0)
+    assert vectors2.dtype == np.float32
+    assert pks2 == table2["id"].to_pylist() == ["0", "1", "2"]
+    assert seqs2.tolist() == [0, 1, 2]
+    assert refs2 == [(0, 0), (0, 1), (0, 2)]
