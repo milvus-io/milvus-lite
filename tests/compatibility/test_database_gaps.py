@@ -4,9 +4,7 @@ The naming cases execute only the upstream
 ``test_milvus_client_create_database_invalid_db_name`` create scenario.
 """
 
-import shutil
 import sys
-import tempfile
 
 import pytest
 from pymilvus import MilvusClient
@@ -15,20 +13,16 @@ from pymilvus.exceptions import MilvusException
 from milvus_lite.adapter.grpc.server import start_server_in_thread
 
 
-@pytest.fixture(scope="session")
-def grpc_server():
-    data_dir = tempfile.mkdtemp(prefix="milvus_lite_database_gaps_")
-    server = None
-    db = None
+@pytest.fixture
+def grpc_server(tmp_path):
+    # Isolate each case so teardown never has to select an invalid database
+    # name. Non-ASCII names in gRPC metadata trigger repeated SDK retries.
+    server, db, port = start_server_in_thread(str(tmp_path))
     try:
-        server, db, port = start_server_in_thread(data_dir)
         yield port
     finally:
-        if server is not None:
-            server.stop(grace=2)
-        if db is not None:
-            db.close()
-        shutil.rmtree(data_dir, ignore_errors=True)
+        server.stop(grace=2).wait()
+        db.close()
 
 
 @pytest.fixture
@@ -37,38 +31,6 @@ def database_client(grpc_server):
     try:
         yield client
     finally:
-        try:
-            database_names = client.list_databases()
-        except Exception:
-            database_names = ["default"]
-
-        for database_name in database_names:
-            if database_name == "default":
-                continue
-            try:
-                client.using_database(database_name)
-                collection_names = client.list_collections()
-            except Exception:
-                collection_names = []
-            for collection_name in collection_names:
-                try:
-                    client.drop_collection(collection_name)
-                except Exception:
-                    pass
-
-        try:
-            client.using_database("default")
-        except Exception:
-            pass
-
-        for database_name in database_names:
-            if database_name == "default":
-                continue
-            try:
-                client.drop_database(database_name)
-            except Exception:
-                pass
-
         client.close()
 
 

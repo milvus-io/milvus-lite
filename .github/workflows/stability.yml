@@ -22,11 +22,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          pip install pymilvus
+          python -m pip install -e ".[dev,server]"
 
       - name: Run full functional suite
-        run: pytest -q --tb=short -m "not slow and not soak" --ignore=tests/benchmark
+        run: >-
+          pytest -q --tb=short -m "not slow and not soak" --ignore=tests/benchmark
+          --durations=20 -o faulthandler_timeout=60
 
       - name: Run slow stability tests
         run: pytest -q --tb=short -m "slow and not soak" --ignore=tests/benchmark

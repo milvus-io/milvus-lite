@@ -6,9 +6,15 @@ on:
   pull_request:
     branches: [main, python-pure]
 
+# Supersede stale PR runs while keeping each branch push independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -37,12 +43,16 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          pip install pymilvus
+          python -m pip install -e ".[dev,server]"
 
       - name: Run tests
-        run: pytest -x -q --tb=short -m "not slow and not soak" --ignore=tests/benchmark
-
-      - name: Run tests with coverage
-        if: matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'
-        run: pytest --cov=milvus_lite --cov-report=term-missing -q -m "not slow and not soak" --ignore=tests/benchmark
+        env:
+          PYTEST_ADDOPTS: ${{ matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest' && '--cov=milvus_lite --cov-report=term-missing' || '' }}
+          # Avoid multiplying native thread pools across pytest workers.
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        # Keep tests sharing a module-scoped gRPC server on the same worker.
+        run: >-
+          pytest -n 4 --dist=loadfile -x -q --tb=short
+          -m "not slow and not soak" --ignore=tests/benchmark
+          --durations=20 -o faulthandler_timeout=60
