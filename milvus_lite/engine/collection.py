@@ -188,8 +188,7 @@ def _serialized_write(method):
     @wraps(method)
     def locked(self, *args, **kwargs):
         with self._write_lock:
-            if self._bg_closed:
-                raise RuntimeError(f"Collection {self._name!r} is closed")
+            self._check_open()
             return method(self, *args, **kwargs)
 
     return locked
@@ -1585,6 +1584,7 @@ class Collection:
         re-enable search.
         """
         with self._maintenance_lock:
+            self._check_open()
             if field_name in self._index_specs:
                 raise IndexAlreadyExistsError(
                     f"index already exists for field {field_name!r}; "
@@ -1663,6 +1663,7 @@ class Collection:
         only support one index per Collection) are left alone.
         """
         with self._maintenance_lock:
+            self._check_open()
             if not self._index_specs:
                 raise IndexNotFoundError("no index to drop")
             if field_name is not None and field_name not in self._index_specs:
@@ -1681,6 +1682,7 @@ class Collection:
         self._wait_for_bg()
 
         with self._maintenance_lock:
+            self._check_open()
             if not self._index_specs:
                 raise IndexNotFoundError("no index to drop")
             if field_name is not None and field_name not in self._index_specs:
@@ -2321,6 +2323,10 @@ class Collection:
 
     # ── lifecycle ───────────────────────────────────────────────
 
+    def _check_open(self) -> None:
+        if self._bg_closed:
+            raise RuntimeError(f"Collection {self._name!r} is closed")
+
     def close(self) -> None:
         """Flush any pending state and shut down the WAL.
 
@@ -2328,14 +2334,18 @@ class Collection:
         in-flight background compaction/index tasks, then shuts down
         the background executor.
         """
-        with self._write_lock:
-            if not self._bg_closed:
+        # Invalidate this writer even on flush failure. Exit the executor
+        # context last so every closer joins the worker outside the write lock.
+        with self._bg_executor, self._write_lock:
+            if self._bg_closed:
+                return
+            try:
                 self.flush()
                 self._wal.close_and_delete()
-                self._bg_closed = True
-
-        # Concurrent close callers must all wait for the worker to finish.
-        self._bg_executor.shutdown(wait=True)
+            finally:
+                # Synchronize invalidation with in-flight manifest updates.
+                with self._maintenance_lock:
+                    self._bg_closed = True
 
     # ── introspection ───────────────────────────────────────────
 

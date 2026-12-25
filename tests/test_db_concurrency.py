@@ -157,7 +157,7 @@ def test_interrupted_rollback_cannot_rebind_alias(tmp_path, schema):
     ("drop_collection", ("docs",)),
     ("truncate_collection", ("docs",)),
 ])
-def test_failed_close_stops_old_worker_before_reopen(tmp_path, schema, operation, args):
+def test_failed_close_retires_old_writer_before_reopen(tmp_path, schema, operation, args):
     with MilvusLite(str(tmp_path)) as db:
         old = db.create_collection("docs", schema)
         with patch.object(old._wal, "close_and_delete", side_effect=OSError("WAL")):
@@ -165,12 +165,33 @@ def test_failed_close_stops_old_worker_before_reopen(tmp_path, schema, operation
                 getattr(db, operation)(*args)
         with pytest.raises(RuntimeError, match="shutdown"):
             old._bg_executor.submit(lambda: None)
-        db.get_collection("docs").create_partition("after_failure")
+        current = db.get_collection("docs")
+        current.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
+        current.flush()
+        # A request holding the old handle must not overwrite the new manifest.
+        with pytest.raises(RuntimeError, match="closed"):
+            old.create_index("vec", {"index_type": "FLAT", "metric_type": "L2"})
+        with pytest.raises(RuntimeError, match="closed"):
+            old.drop_index("vec")
     with MilvusLite(str(tmp_path)) as db:
-        assert db.get_collection("docs").has_partition("after_failure")
+        assert db.get_collection("docs").get([1])[0]["id"] == 1
 
 
-def test_snapshot_does_not_block_unrelated_collections(tmp_path, schema):
+def test_committed_drop_retries_cleanup_on_reopen(tmp_path, schema):
+    staging = tmp_path / ".database-staging"
+    with MilvusLite(str(tmp_path)) as db:
+        db.create_collection("docs", schema)
+        db.create_alias("docs", "current")
+        with patch("shutil.rmtree", side_effect=PermissionError("busy")):
+            db.drop_collection("docs")
+        assert not db.has_collection("docs") and not db.list_aliases()
+        assert any(staging.iterdir())
+    with MilvusLite(str(tmp_path)) as db:
+        assert not any(staging.iterdir())
+        assert not db.list_collections() and not db.list_aliases()
+
+
+def test_snapshot_does_not_block_catalog_reads(tmp_path, schema):
     waiting, resume = threading.Event(), threading.Event()
 
     def pause():
@@ -185,9 +206,35 @@ def test_snapshot_does_not_block_unrelated_collections(tmp_path, schema):
             try:
                 assert waiting.wait(timeout=5)
                 assert pool.submit(db.get_collection, "other").result(timeout=5) is other
+                assert pool.submit(db.list_collections).result(timeout=5) == ["docs", "other"]
+                assert pool.submit(db.get_collection, "docs").result(timeout=5) is docs
             finally:
                 resume.set()
             snapshot.result(timeout=5)
+
+
+def test_alias_write_does_not_block_other_database(tmp_path, schema):
+    writing, resume = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def pause(src, dst):
+        if os.path.basename(dst) == "aliases.json":
+            writing.set()
+            assert resume.wait(timeout=10)
+        return replace(src, dst)
+
+    with MilvusLite(str(tmp_path)) as db, ThreadPoolExecutor(2) as pool:
+        db.create_collection("docs", schema)
+        db.create_database("other")
+        other = db.create_collection("docs", schema, database_name="other")
+        with patch("os.replace", pause):
+            update = pool.submit(db.create_alias, "docs", "current")
+            try:
+                assert writing.wait(timeout=5)
+                assert pool.submit(db.get_collection, "docs", "other").result(timeout=5) is other
+            finally:
+                resume.set()
+            update.result(timeout=5)
 
 
 def test_close_race(tmp_path, schema):
