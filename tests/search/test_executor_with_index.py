@@ -15,12 +15,14 @@ Result equivalence is validated by exact id-set match (vectors are
 chosen so there are no distance ties).
 """
 
+from types import SimpleNamespace
 from typing import List
 
 import numpy as np
 import pytest
 
 from milvus_lite.engine.collection import Collection
+from milvus_lite.index.brute_force import BruteForceIndex
 from milvus_lite.schema.types import CollectionSchema, DataType, FieldSchema
 from milvus_lite.search.assembler import assemble_candidates
 from milvus_lite.search.executor import execute_search
@@ -381,8 +383,6 @@ def test_new_path_uses_attached_segment_index(tmp_path, schema):
     should use it instead of building a fresh one. We can't easily
     instrument that, but we can at least confirm the result is still
     correct when an index is attached."""
-    from milvus_lite.index.brute_force import BruteForceIndex
-
     c = Collection("attached", str(tmp_path / "data"), schema)
     try:
         c.insert([
@@ -408,8 +408,6 @@ class _UnreachableRowIndex:
     node with no incoming edges."""
 
     def __init__(self, vectors, metric, unreachable):
-        from milvus_lite.index.brute_force import BruteForceIndex
-
         self._inner = BruteForceIndex.build(vectors, metric)
         self._unreachable = unreachable
 
@@ -454,15 +452,14 @@ def test_exact_when_top_k_covers_all_valid_rows(tmp_path, schema):
 @pytest.mark.parametrize("metric", ["COSINE", "L2", "IP"])
 def test_sparse_tenant_indexed_search(tmp_path, index_type, metric):
     pytest.importorskip("faiss")
-    from milvus_lite.index.brute_force import BruteForceIndex
     schema = CollectionSchema(fields=[
         FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
-        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=16),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=32),
         FieldSchema(name="tenant", dtype=DataType.INT64),
     ])
     rng = np.random.default_rng(398)
-    vectors = rng.normal(size=(4000, 16)).astype(np.float32)
-    queries = rng.normal(size=(50, 16)).astype(np.float32)
+    vectors = rng.normal(size=(4000, 32)).astype(np.float32)
+    queries = rng.normal(size=(50, 32)).astype(np.float32)
     c = Collection("tenants", str(tmp_path / "data"), schema)
     try:
         c.insert([{"id": i, "vec": v.tolist(), "tenant": i % 200}
@@ -474,15 +471,136 @@ def test_sparse_tenant_indexed_search(tmp_path, index_type, metric):
         (seg,) = c._segment_cache.values()  # noqa: SLF001
         assert seg.index is not None and seg.index.index_type == index_type
         assert "tenant" in seg.scalar_indexes
-        results = c.search(queries.tolist(), top_k=10, expr="tenant == 7")
+        results = c.search(
+            queries.tolist(), top_k=10, expr="tenant == 7", search_params={"ef": 1},
+        )
         ids, scores = BruteForceIndex.build(vectors, metric).search(
             queries, 10, np.arange(4000) % 200 == 7,
         )
-        scores = 1 - scores if metric == "COSINE" else (-scores if metric == "IP" else scores ** 2)
+        if metric == "COSINE":
+            scores = 1 - scores
+        elif metric == "IP":
+            scores = -scores
+        else:
+            scores = scores ** 2
         assert all(len(row) == 10 for row in results)
         np.testing.assert_array_equal([[h["id"] for h in row] for row in results], ids)
         np.testing.assert_allclose(
-            [[h["distance"] for h in row] for row in results], scores, atol=2e-6,
+            [[h["distance"] for h in row] for row in results], scores,
+            rtol=1e-6 if metric == "IP" else 1e-7, atol=2e-6,
         )
     finally:
         c.close()
+
+
+@pytest.mark.parametrize("index_type", ["HNSW", "HNSW_SQ"])
+def test_filtered_hnsw_exact_only_for_queries_still_short(
+    tmp_path, schema, monkeypatch, index_type,
+):
+    pytest.importorskip("faiss")
+    rng = np.random.default_rng(398)
+    vectors = rng.normal(size=(5000, 8)).astype(np.float32)
+    mask = np.zeros(len(vectors), dtype=bool)
+    mask[rng.choice(len(vectors), 400, replace=False)] = True
+    queries = rng.normal(size=(2, 8)).astype(np.float32)
+    c = Collection("retry", str(tmp_path / "data"), schema)
+    try:
+        c.insert([
+            {"id": i, "vec": v.tolist(), "active": bool(mask[i]), "score": 0.0}
+            for i, v in enumerate(vectors)
+        ])
+        c.flush()
+        c.create_index("vec", {"index_type": index_type, "metric_type": "L2"})
+        (seg,) = c._segment_cache.values()
+        kwargs = dict(top_k=10, expr="active == true", search_params={"ef": 1})
+        for hits in c.search(queries.tolist(), **kwargs):
+            assert len(hits) == 10
+            assert all(mask[hit["id"]] for hit in hits)
+
+        calls = []
+
+        def always_short(batch, k, *, params):
+            # The first query has a complete ANN result. Only the second
+            # should exhaust the retries and be scored against original rows.
+            calls.append((len(batch), params.efSearch))
+            ids = np.full((len(batch), k), -1, dtype=np.int64)
+            dists = np.full((len(batch), k), np.inf, dtype=np.float32)
+            if len(calls) == 1:
+                ids[0] = np.flatnonzero(mask)[:k]
+                dists[0] = np.arange(k)
+            return dists, ids
+
+        monkeypatch.setattr(seg.index._index, "search", always_short)
+        first, second = c.search(queries.tolist(), **kwargs)
+        assert calls == [(2, 1), (1, 64), (1, 128), (1, 256), (1, 512)]
+        assert [h["id"] for h in first] == np.flatnonzero(mask)[:10].tolist()
+        ids, dists = BruteForceIndex.build(vectors, "L2").search(queries[1:], 10, mask)
+        np.testing.assert_array_equal([h["id"] for h in second], ids[0])
+        np.testing.assert_allclose([h["distance"] for h in second], dists[0] ** 2)
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("index_type,expr", [
+    ("HNSW", None), ("HNSW_SQ", None),
+    ("HNSW", "id >= 0"), ("HNSW_SQ", "id >= 0"),
+    ("IVF_FLAT", None), ("IVF_SQ8", None),
+    ("IVF_FLAT", "id < 8"), ("IVF_SQ8", "id < 8"),
+])
+def test_short_results_outside_filtered_hnsw_do_not_trigger_scan(
+    col_two_partitions, index_type, expr,
+):
+    col = col_two_partitions
+    seg = next(s for s in col._segment_cache.values() if s.partition == "p1")
+    calls = []
+
+    def search(queries, top_k, valid_mask=None, params=None):
+        calls.append((valid_mask, params))
+        return np.array([[0, -1]]), np.array([[0.0, np.inf]])
+
+    seg.attach_index(SimpleNamespace(index_type=index_type, metric="L2", search=search))
+    params = {"nprobe": 1} if index_type.startswith("IVF") else {"ef": 8}
+    [hits] = col.search(
+        [_vec(0)], top_k=2, partition_names=["p1"], metric_type="L2",
+        expr=expr, search_params=params,
+    )
+    assert [h["id"] for h in hits] == [0]
+    assert len(calls) == 1
+    assert (calls[0][0] is not None) == (expr == "id < 8")
+    assert calls[0][1] == params
+
+
+def test_filtered_hnsw_l2_batches_and_validates_queries(col_two_partitions, monkeypatch):
+    from milvus_lite.index import brute_force
+    from milvus_lite.search import executor_indexed
+
+    col = col_two_partitions
+    seg = next(s for s in col._segment_cache.values() if s.partition == "p1")
+    seg.attach_index(SimpleNamespace(index_type="HNSW", metric="L2"))
+    kwargs = dict(top_k=3, partition_names=["p1"], metric_type="L2", expr="id < 8")
+    with pytest.raises(ValueError, match="dimension"):
+        col.search([[1.0]], **kwargs)
+
+    queries = np.array([_vec(i) for i in range(5)], dtype=np.float32)
+    expected = _run_old_path(col, queries, **kwargs)
+    # Two queries per batch, with 8 candidates of dimension 8.
+    monkeypatch.setattr(executor_indexed, "_HNSW_L2_BATCH_BYTES", 2 * 2 * 8 * 8 * 4)
+    compute = brute_force.compute_distances
+    batches = []
+
+    def record(batch, vectors, metric):
+        batches.append(len(batch))
+        return compute(batch, vectors, metric)
+
+    monkeypatch.setattr(brute_force, "compute_distances", record)
+    _assert_results_equal(expected, _run_new_path(col, queries, **kwargs))
+    assert batches == [2, 2, 1]
+
+
+def test_filtered_hnsw_rejects_mixed_metrics_across_segments(col_two_partitions):
+    col = col_two_partitions
+    for seg in col._segment_cache.values():
+        seg.attach_index(SimpleNamespace(index_type="HNSW", metric="L2"))
+    # The expression matches every row in p1 and only part of p2.
+    with pytest.raises(ValueError, match="search metric IP.*index metric L2"):
+        col.search([_vec(1)], top_k=2, expr="id < 108", metric_type="IP")

@@ -8,6 +8,7 @@ local_id space) the differential test catches it.
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -42,6 +43,11 @@ def vectors() -> np.ndarray:
 def queries() -> np.ndarray:
     np.random.seed(1)
     return np.random.randn(5, 8).astype(np.float32)
+
+
+@pytest.fixture(params=["HNSW", "HNSW_SQ"])
+def index_cls(request):
+    return FaissHnswIndex if request.param == "HNSW" else FaissHnswSqIndex
 
 
 HNSW_PARAMS = {"M": 16, "efConstruction": 200}
@@ -207,9 +213,8 @@ def test_search_params_ef_overrides_default(vectors, queries):
     assert ids.shape == (5, 5)
 
 
-@pytest.mark.parametrize("index_type", ["HNSW", "HNSW_SQ"])
-def test_search_params_ef_reaches_selector(index_type, vectors, queries, monkeypatch):
-    index_cls = FaissHnswIndex if index_type == "HNSW" else FaissHnswSqIndex
+@pytest.mark.parametrize("filtered", [False, True])
+def test_search_params_ef_is_per_call(index_cls, filtered, vectors, queries, monkeypatch):
     original = faiss.SearchParametersHNSW
     captured = []
 
@@ -218,11 +223,12 @@ def test_search_params_ef_reaches_selector(index_type, vectors, queries, monkeyp
         return captured[-1]
 
     monkeypatch.setattr(faiss, "SearchParametersHNSW", capture)
-    large_vectors = np.random.default_rng(42).normal(size=(1000, 8)).astype(np.float32)
-    idx = index_cls.build(large_vectors, "L2", HNSW_PARAMS)
-    idx.search(queries, top_k=5, valid_mask=np.ones(1000, dtype=bool), params={"ef": 123})
+    idx = index_cls.build(vectors, "L2", HNSW_PARAMS)
+    mask = np.arange(len(vectors)) % 2 == 0 if filtered else None
+    idx.search(queries, top_k=5, valid_mask=mask, params={"ef": 123})
 
     assert captured[0].efSearch == 123
+    assert (captured[0].sel is not None) == filtered
 
 
 # ---------------------------------------------------------------------------
@@ -271,35 +277,31 @@ def test_load_dim_mismatch_raises(tmp_path, vectors):
         FaissHnswIndex.load(path, metric="L2", dim=16)
 
 
-@pytest.mark.parametrize("metric", ["COSINE", "L2", "IP"])
-@pytest.mark.parametrize("n,n_valid", [(4000, 20), (5000, 400)])
-def test_filtered_cardinality_regression(metric, n, n_valid):
-    from milvus_lite.index.brute_force import BruteForceIndex
-    rng = np.random.default_rng(398)
-    vectors = rng.normal(size=(n, 32)).astype(np.float32)
-    queries = rng.normal(size=(50, 32)).astype(np.float32)
-    mask = np.arange(n) % (n // n_valid) == 7
-    index = FaissHnswIndex.build(vectors, metric)
-    ids, scores = index.search(queries, 10, mask, {"ef": 1})
-    assert np.all((ids >= 0).sum(axis=1) == 10)
-    assert np.all(mask[ids])
-    if n_valid == 20:
-        expected_ids, expected_scores = BruteForceIndex.build(vectors, metric).search(
-            queries, 10, mask,
-        )
-        np.testing.assert_array_equal(ids, expected_ids)
-        # Per-query and batched float32 dot products can accumulate in
-        # different orders. Allow for rounding at the scale of IP scores.
-        rtol = 1e-6 if metric == "IP" else 1e-7
-        np.testing.assert_allclose(scores, expected_scores, rtol=rtol, atol=2e-6)
+def test_retry_only_underfilled_queries(index_cls, vectors, queries, monkeypatch):
+    index = index_cls.build(vectors, "L2")
+    calls = []
+
+    def search(batch, k, *, params):
+        calls.append((batch, params.efSearch))
+        assert params.sel.is_member(2) and not params.sel.is_member(1)
+        if len(calls) == 1:
+            return np.array([[1., 4.], [9., np.inf]]), np.array([[0, 2], [4, -1]])
+        return np.array([[16., 25.]]), np.array([[6, 8]])
+
+    monkeypatch.setattr(index._index, "search", search)
+    mask = np.arange(len(vectors)) % 2 == 0
+    ids, dists = index.search(queries[:2], 2, mask, {"ef": 8})
+
+    assert [ef for _, ef in calls] == [8, 64]
+    np.testing.assert_array_equal(calls[1][0], queries[1:2])
+    np.testing.assert_array_equal(ids, [[0, 2], [6, 8]])
+    np.testing.assert_array_equal(dists, [[1, 2], [4, 5]])
 
 
-@pytest.mark.parametrize("cls", [FaissHnswIndex, FaissHnswSqIndex])
-def test_concurrent_search_parameters_are_local(cls):
-    from concurrent.futures import ThreadPoolExecutor
+def test_concurrent_search_parameters_are_local(index_cls):
     rng = np.random.default_rng(398)
     vectors = rng.normal(size=(500, 16)).astype(np.float32)
-    index = cls.build(vectors, "L2")
+    index = index_cls.build(vectors, "L2")
     original = index._index.hnsw.efSearch
 
     def search(ef):
