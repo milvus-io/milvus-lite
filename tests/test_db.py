@@ -14,6 +14,7 @@ from milvus_lite.exceptions import (
     DatabaseAlreadyExistsError,
     DatabaseNotEmptyError,
     DatabaseNotFoundError,
+    DataDirFormatError,
     DataDirLockedError,
     SchemaValidationError,
 )
@@ -70,6 +71,14 @@ def test_construction_idempotent_on_existing(tmp_path):
     db1.close()
     db2 = MilvusLite(data_dir)
     db2.close()  # no error
+
+
+def test_construction_on_regular_file_explains_format(tmp_path):
+    db_file = tmp_path / "legacy.db"
+    db_file.write_bytes(b"SQLite format 3\x00")
+    with pytest.raises(DataDirFormatError, match="stores a database as a directory"):
+        MilvusLite(str(db_file))
+    assert db_file.read_bytes() == b"SQLite format 3\x00"
 
 
 # ---------------------------------------------------------------------------

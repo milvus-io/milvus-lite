@@ -47,6 +47,7 @@ from milvus_lite.exceptions import (
     DatabaseAlreadyExistsError,
     DatabaseNotEmptyError,
     DatabaseNotFoundError,
+    DataDirFormatError,
     DataDirLockedError,
 )
 from milvus_lite.schema.persistence import load_schema, save_schema
@@ -117,6 +118,13 @@ class MilvusLite:
         self._busy: dict[_CollectionKey, bool] = {}
         self._alias_writes: set[str] = set()
         self._data_dir = data_dir
+        if os.path.isfile(data_dir):
+            raise DataDirFormatError(
+                f"{data_dir!r} is a file, but milvus-lite 3.x stores a database "
+                "as a directory. A .db file created by milvus-lite 2.x cannot be "
+                "opened or migrated automatically: use a new path and re-import "
+                "the data."
+            )
         os.makedirs(data_dir, exist_ok=True)
         os.makedirs(self._collections_root(DEFAULT_DATABASE_NAME), exist_ok=True)
         os.makedirs(self._databases_root(), exist_ok=True)
