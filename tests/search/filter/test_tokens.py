@@ -459,3 +459,40 @@ def test_dollar_alone_rejected():
 def test_dollar_other_rejected():
     with pytest.raises(FilterParseError, match="\\$meta"):
         tokenize("$other")
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("escaped, expected", [
+    (r"\u00e9", "é"), (r"\u00E9", "é"),
+    (r"\u4e2d\u6587", "中文"), (r"\ud83d\ude80", "🚀"),
+    (r"\b", "\b"), (r"\f", "\f"), (r"\/", "/"),
+    (r"\n\r\t", "\n\r\t"), (r"\\", "\\"),
+    (r"\'", "'"), (r'\"', '"'),
+])
+def test_string_escape_sequences(quote, escaped, expected):
+    source = quote + escaped + quote
+    tokens = tokenize(source)
+    assert tokens[0] == Token(TokenKind.STRING, source, 0, expected)
+    assert tokens[1].pos == len(source)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("escaped, message, offset", [
+    (r"\u12", "invalid Unicode escape", 0),
+    (r"\u123g", "invalid Unicode escape", 0),
+    (r"\ud83d", "unpaired high surrogate", 0),
+    (r"\ud83d\u0041", "unpaired high surrogate", 0),
+    (r"\ud83dx", "unpaired high surrogate", 0),
+    (r"\ud83d\n", "unpaired high surrogate", 0),
+    (r"\ud83d\u12", "invalid Unicode escape", 6),
+    (r"\ud83d\u123g", "invalid Unicode escape", 6),
+    (r"\ude80", "unpaired low surrogate", 0),
+])
+@pytest.mark.parametrize("closed", [True, False])
+def test_malformed_unicode_escape(quote, escaped, message, offset, closed):
+    source = "name == " + quote + escaped + (quote if closed else "")
+    with pytest.raises(FilterParseError, match=message) as exc:
+        tokenize(source)
+    assert exc.value.source == source
+    assert exc.value.pos == 9 + offset
+    assert f"at column {10 + offset}" in str(exc.value)
