@@ -288,7 +288,10 @@ def test_filtered_cardinality_regression(metric, n, n_valid):
             queries, 10, mask,
         )
         np.testing.assert_array_equal(ids, expected_ids)
-        np.testing.assert_allclose(scores, expected_scores, atol=2e-6)
+        # Per-query and batched float32 dot products can accumulate in
+        # different orders. Allow for rounding at the scale of IP scores.
+        rtol = 1e-6 if metric == "IP" else 1e-7
+        np.testing.assert_allclose(scores, expected_scores, rtol=rtol, atol=2e-6)
 
 
 @pytest.mark.parametrize("cls", [FaissHnswIndex, FaissHnswSqIndex])
