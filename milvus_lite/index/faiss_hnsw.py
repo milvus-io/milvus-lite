@@ -180,27 +180,9 @@ class FaissHnswIndex(VectorIndex):
             valid_indices = np.flatnonzero(valid_mask).astype(np.int64)
             if valid_indices.size == 0:
                 return result_ids, result_dists
-            n_valid = valid_indices.size
-            if (n_valid <= max(top_k * 4, 256)
-                    or (n_valid / self.num_vectors <= 0.02 and n_valid <= 2048)):
-                return self._exact_search_subset(queries_c, top_k, valid_indices)
-            sel = faiss.IDSelectorBatch(valid_indices)
-            # SearchParametersHNSW overrides the index-level efSearch.
-            sp = faiss.SearchParametersHNSW(sel=sel, efSearch=ef)
-            faiss_dists, faiss_ids = self._index.search(queries_c, top_k, params=sp)
-            for _ in range(4):
-                short_qs = np.flatnonzero(
-                    ((faiss_ids >= 0) & (faiss_dists < 1e30)).sum(axis=1)
-                    < min(top_k, n_valid)
-                )
-                if short_qs.size == 0 or ef >= self.num_vectors:
-                    break
-                ef = min(self.num_vectors, max(ef * 2, top_k * 2, 64))
-                retry_dists, retry_ids = self._index.search(
-                    queries_c[short_qs], top_k,
-                    params=faiss.SearchParametersHNSW(sel=sel, efSearch=ef),
-                )
-                faiss_dists[short_qs], faiss_ids[short_qs] = retry_dists, retry_ids
+            faiss_dists, faiss_ids = _search_filtered_hnsw(
+                self._index, queries_c, top_k, valid_indices, ef,
+            )
         else:
             faiss_dists, faiss_ids = self._index.search(
                 queries_c, top_k, params=faiss.SearchParametersHNSW(efSearch=ef),
@@ -221,36 +203,7 @@ class FaissHnswIndex(VectorIndex):
                 result_ids[q, j] = fid
                 result_dists[q, j] = self._normalize_distance(fdist)
 
-        if valid_mask is not None:
-            short_qs = np.flatnonzero(
-                (result_ids >= 0).sum(axis=1) < min(top_k, n_valid)
-            )
-            if short_qs.size:
-                result_ids[short_qs], result_dists[short_qs] = self._exact_search_subset(
-                    queries_c[short_qs], top_k, valid_indices,
-                )
         return result_ids, result_dists
-
-    def _exact_search_subset(self, queries, top_k, valid_indices):
-        """Search reconstructed rows; queries are already cosine-normalized."""
-        valid_indices = np.asarray(valid_indices, dtype=np.int64)
-        ids = np.full((len(queries), top_k), -1, dtype=np.int64)
-        distances = np.full(ids.shape, np.inf, dtype=np.float32)
-        if not valid_indices.size or top_k <= 0:
-            return ids, distances
-        vectors = self._index.reconstruct_batch(valid_indices)
-        k = min(top_k, len(valid_indices))
-        for q, query in enumerate(queries):
-            if self.metric == "L2":
-                scores = np.linalg.norm(vectors - query, axis=1)
-            elif self.metric == "COSINE":
-                scores = 1.0 - vectors @ query
-            else:
-                scores = -(vectors @ query)
-            order = np.argsort(scores, kind="stable")[:k]
-            ids[q, :k] = valid_indices[order]
-            distances[q, :k] = scores[order]
-        return ids, distances
 
     def _normalize_distance(self, faiss_dist: float) -> float:
         """Convert a single FAISS-internal distance to MilvusLite's
@@ -292,6 +245,34 @@ class FaissHnswIndex(VectorIndex):
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
+
+def _search_filtered_hnsw(
+    index: faiss.Index,
+    queries: np.ndarray,
+    top_k: int,
+    valid_indices: np.ndarray,
+    ef: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Retry only underfilled queries, reusing the selector for both HNSW variants."""
+    selector = faiss.IDSelectorBatch(valid_indices)
+
+    def search(batch, ef_search):
+        params = faiss.SearchParametersHNSW(sel=selector, efSearch=ef_search)
+        return index.search(batch, top_k, params=params)
+
+    dists, ids = search(queries, ef)
+    target = min(top_k, valid_indices.size)
+    for _ in range(4):
+        if ef >= index.ntotal or valid_indices.size == index.ntotal:
+            break
+        counts = ((ids >= 0) & (dists < 1e30)).sum(axis=1)
+        short = np.flatnonzero(counts < target)
+        if not short.size:
+            break
+        ef = min(index.ntotal, max(ef * 2, top_k * 2, 64))
+        dists[short], ids[short] = search(queries[short], ef)
+    return dists, ids
+
 
 def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
     """L2-normalize each row. Zero-norm rows are left as-is to avoid

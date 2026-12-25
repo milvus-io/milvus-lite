@@ -39,11 +39,71 @@ import numpy as np
 from milvus_lite.index.brute_force import BruteForceIndex
 
 if TYPE_CHECKING:
+    from milvus_lite.index.protocol import VectorIndex
     from milvus_lite.index.scalar import IndexedFilterPlan
     from milvus_lite.search.filter.semantic import CompiledExpr
     from milvus_lite.storage.delta_index import DeltaIndex
     from milvus_lite.storage.memtable import MemTable
     from milvus_lite.storage.segment import Segment
+
+
+# L2 materializes both the query/candidate differences and their squares.
+# Limit these temporaries to one batch (at least one query) on HNSW fallback.
+_HNSW_L2_BATCH_BYTES = 16 * 1024 * 1024
+
+
+def _recall_filtered_hnsw(
+    index: "VectorIndex",
+    vectors: np.ndarray,
+    queries: np.ndarray,
+    top_k: int,
+    metric: str,
+    mask: Optional[np.ndarray],
+    n_valid: int,
+    params: Optional[Dict[str, Any]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Use original segment vectors for exact results, including for HNSW_SQ."""
+    # NumPy would silently broadcast a one-dimensional L2 query.
+    if queries.shape[1] != vectors.shape[1]:
+        raise ValueError(
+            f"query dimension {queries.shape[1]} != vector dimension {vectors.shape[1]}"
+        )
+    # An expression can match an entire segment. Its ANN scores must still
+    # use the same metric as exact scores from other segments.
+    if index.metric != metric:
+        raise ValueError(f"search metric {metric} does not match index metric {index.metric}")
+
+    def exact(batch):
+        brute = BruteForceIndex.build(vectors, metric)
+        batch_size = len(batch)
+        if metric == "L2":
+            bytes_per_query = 2 * n_valid * vectors.shape[1] * vectors.itemsize
+            batch_size = max(1, _HNSW_L2_BATCH_BYTES // bytes_per_query)
+        if len(batch) <= batch_size:
+            return brute.search(batch, top_k, valid_mask=mask)
+
+        ids = np.empty((len(batch), top_k), dtype=np.int64)
+        dists = np.empty(ids.shape, dtype=np.float32)
+        for start in range(0, len(batch), batch_size):
+            chunk = slice(start, start + batch_size)
+            ids[chunk], dists[chunk] = brute.search(batch[chunk], top_k, valid_mask=mask)
+        return ids, dists
+
+    # Skip traversal for small subsets. Cap the shortcut so large top_k
+    # requests don't automatically force a scan.
+    small_subset = mask is not None and n_valid <= 2048 and (
+        n_valid <= max(4 * top_k, 256) or n_valid <= 0.05 * len(vectors)
+    )
+    if n_valid <= top_k or small_subset:
+        return exact(queries)
+
+    ids, dists = index.search(queries, top_k, valid_mask=mask, params=params)
+    if mask is not None:
+        # The adapter has already retried with larger efSearch values.
+        short = np.flatnonzero((ids >= 0).sum(axis=1) < top_k)
+        if short.size:
+            ids[short], dists[short] = exact(queries[short])
+    return ids, dists
 
 
 def execute_search_with_index(
@@ -201,35 +261,21 @@ def execute_search_with_index(
         n_valid = int(local_mask.sum())
         if n_valid == 0:
             return
-        filtered = n_valid < n
-        valid_indices = np.flatnonzero(local_mask) if filtered else None
-
-        def exact_subset(queries):
-            if not filtered:
-                return BruteForceIndex.build(vectors, metric_type).search(queries, top_k)
-            subset = BruteForceIndex.build(vectors[valid_indices], metric_type)
-            ids, scores = subset.search(queries, top_k)
-            present = ids >= 0
-            ids[present] = valid_indices[ids[present]]
-            return ids, scores
-        if (index is None or n_valid <= top_k or
-                (filtered and (n_valid <= max(top_k * 4, 256) or
-                 (n_valid / n <= 0.05 and n_valid <= 2048)))):
-            local_ids, dists = exact_subset(query_vectors)
+        # An all-true mask would unnecessarily constrain FAISS traversal.
+        mask = local_mask if n_valid < n else None
+        if compiled_filter is not None and getattr(index, "index_type", None) in (
+            "HNSW", "HNSW_SQ",
+        ):
+            local_ids, dists = _recall_filtered_hnsw(
+                index, vectors, query_vectors, top_k, metric_type, mask, n_valid, search_params,
+            )
         else:
+            # Preserve exact search when top_k covers every valid row (#369).
+            if index is None or n_valid <= top_k:
+                index = BruteForceIndex.build(vectors, metric_type)
             local_ids, dists = index.search(
-                query_vectors, top_k,
-                valid_mask=local_mask if filtered else None,
-                params=search_params,
+                query_vectors, top_k, valid_mask=mask, params=search_params,
             )
-            short_qs = np.flatnonzero(
-                (local_ids >= 0).sum(axis=1) < min(top_k, n_valid)
-            )
-            if short_qs.size:
-                local_ids, dists = local_ids.copy(), dists.copy()
-                local_ids[short_qs], dists[short_qs] = exact_subset(
-                    query_vectors[short_qs]
-                )
         for q in range(nq):
             for j in range(top_k):
                 lid = int(local_ids[q, j])
