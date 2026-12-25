@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -42,6 +43,7 @@ from milvus_lite.exceptions import (
     DatabaseNotEmptyError,
     DatabaseNotFoundError,
     DataDirLockedError,
+    InvalidDatabaseNameError,
 )
 from milvus_lite.schema.persistence import load_schema, save_schema
 from milvus_lite.schema.types import CollectionSchema
@@ -115,7 +117,6 @@ class MilvusLite:
         properties: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._check_open()
-        name = self._normalize_database_name(name)
         self._validate_database_name(name)
         if self.has_database(name):
             raise DatabaseAlreadyExistsError(f"database {name!r} already exists")
@@ -141,8 +142,13 @@ class MilvusLite:
 
     def drop_database(self, name: str) -> None:
         self._check_open()
-        name = self._normalize_database_name(name)
-        self._validate_database_name(name)
+        try:
+            self._validate_database_name(name)
+        except InvalidDatabaseNameError:
+            # Older releases accepted filesystem-safe names. Only allow an
+            # exact match so a path alias cannot drop a different database.
+            if name not in self.list_databases():
+                raise
         if name == DEFAULT_DATABASE_NAME:
             raise ValueError("cannot drop default database")
         if not self.has_database(name):
@@ -159,7 +165,8 @@ class MilvusLite:
 
     def has_database(self, name: str) -> bool:
         name = self._normalize_database_name(name)
-        self._validate_database_name(name)
+        # Lookups must still work for databases created by older releases.
+        self._validate_filesystem_name(name, "database")
         if name == DEFAULT_DATABASE_NAME:
             return True
         return os.path.isdir(self._database_dir(name))
@@ -751,7 +758,6 @@ class MilvusLite:
 
     def _require_database(self, name: Optional[str]) -> str:
         name = self._normalize_database_name(name)
-        self._validate_database_name(name)
         if not self.has_database(name):
             raise DatabaseNotFoundError(f"database {name!r} does not exist")
         return name
@@ -917,9 +923,21 @@ class MilvusLite:
             out["timezone"] = validate_timezone_name(out["timezone"])
         return out
 
-    @classmethod
-    def _validate_database_name(cls, name: str) -> None:
-        cls._validate_filesystem_name(name, "database")
+    @staticmethod
+    def _validate_database_name(name: str) -> None:
+        if not isinstance(name, str):
+            raise TypeError(f"database name must be a string, got {type(name).__name__}")
+        if not name:
+            reason = "database name couldn't be empty"
+        elif len(name.encode("utf-8")) > 255:
+            reason = "the length of a database name must be less than 255 characters"
+        elif not re.match(r"[A-Za-z_]", name):
+            reason = "the first character of a database name must be an underscore or letter"
+        elif not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            reason = "database name can only contain numbers, letters and underscores"
+        else:
+            return
+        raise InvalidDatabaseNameError(f"{reason}: invalid database name[database={name}]")
 
     @classmethod
     def _validate_name(cls, name: str) -> None:

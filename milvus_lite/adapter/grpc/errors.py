@@ -38,6 +38,7 @@ from milvus_lite.exceptions import (
     IndexAlreadyExistsError,
     IndexBackendUnavailableError,
     IndexNotFoundError,
+    InvalidDatabaseNameError,
     MilvusLiteError,
     PartitionAlreadyExistsError,
     PartitionNotFoundError,
@@ -73,6 +74,7 @@ CODE_SUCCESS = 0
 CODE_UNEXPECTED_ERROR = 1
 CODE_COLLECTION_NOT_FOUND = 100   # NOT same as legacy 4
 CODE_INDEX_NOT_FOUND = 700        # NOT same as legacy 11
+CODE_DATABASE_INVALID_NAME = 802
 
 
 # Map: exception type → (legacy_error_code, new_code, label).
@@ -83,6 +85,7 @@ _EXCEPTION_TO_CODE: dict[Type[Exception], tuple[int, int, str]] = {
     CollectionAlreadyExistsError:   (LEGACY_UNEXPECTED_ERROR,         CODE_UNEXPECTED_ERROR,     "CollectionAlreadyExists"),
     DatabaseNotFoundError:          (LEGACY_ILLEGAL_ARGUMENT,         LEGACY_ILLEGAL_ARGUMENT,   "DatabaseNotExists"),
     DatabaseAlreadyExistsError:     (LEGACY_ILLEGAL_ARGUMENT,         LEGACY_ILLEGAL_ARGUMENT,   "DatabaseAlreadyExists"),
+    InvalidDatabaseNameError:       (LEGACY_ILLEGAL_ARGUMENT,         CODE_DATABASE_INVALID_NAME, "InvalidDatabaseName"),
     DatabaseNotEmptyError:          (LEGACY_ILLEGAL_ARGUMENT,         LEGACY_ILLEGAL_ARGUMENT,   "DatabaseNotEmpty"),
     PartitionNotFoundError:         (LEGACY_PARTITION_NOT_EXISTS,     LEGACY_PARTITION_NOT_EXISTS, "PartitionNotExists"),
     PartitionAlreadyExistsError:    (LEGACY_UNEXPECTED_ERROR,         CODE_UNEXPECTED_ERROR,     "PartitionAlreadyExists"),
@@ -119,11 +122,14 @@ def to_status_kwargs(exc: BaseException) -> dict:
     legacy, new_code, _label = _EXCEPTION_TO_CODE.get(
         type(exc), (LEGACY_UNEXPECTED_ERROR, CODE_UNEXPECTED_ERROR, "UnexpectedError"),
     )
-    return {
+    status = {
         "error_code": legacy,
         "code": new_code,
         "reason": str(exc),
     }
+    if isinstance(exc, InvalidDatabaseNameError):
+        status["extra_info"] = {"is_input_error": "true"}
+    return status
 
 
 def success_status_kwargs() -> dict:
