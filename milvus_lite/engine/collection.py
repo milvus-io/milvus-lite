@@ -51,7 +51,7 @@ from milvus_lite.engine.compaction import CompactionManager
 from milvus_lite.engine.flush import execute_flush
 from milvus_lite.engine.operation import DeleteOp, InsertOp, Operation
 from milvus_lite.engine.projection import build_projection_plan, project_record
-from milvus_lite.engine.recovery import execute_recovery
+from milvus_lite.engine.recovery import execute_recovery, rebuild_delta_index
 from milvus_lite.exceptions import (
     CollectionNotLoadedError,
     IndexAlreadyExistsError,
@@ -1974,10 +1974,10 @@ class Collection:
         compaction + index build are offloaded to the background worker.
 
         Synchronous (user thread blocks):
-            1. Freeze MemTable + WAL, swap in fresh ones
+            1. Freeze MemTable + WAL and prepare replacements
             2. Write data/delta parquet files
             3. Atomic manifest commit
-            4. Refresh segment cache for newly flushed segments
+            4. Publish the rotation and refresh the segment cache
             5. Build index for newly flushed segments (fast, small segments)
 
         Asynchronous (background thread):
@@ -2006,19 +2006,33 @@ class Collection:
         # (even for small newly-flushed segments) is deferred to the bg
         # worker so insert latency is bounded by parquet/manifest IO only.
         with self._maintenance_lock:
-            # Publish the rotation and the refreshed segments together to readers.
-            self._memtable, self._wal = new_memtable, new_wal
-            execute_flush(
-                frozen_memtable=frozen_memtable,
-                frozen_wal=frozen_wal,
-                data_dir=self._data_dir,
-                schema=self._schema,
-                manifest=self._manifest,
-                delta_index=self._delta_index,
-                new_wal_number=new_wal_number,
-            )
-            self._recovered_wal_bytes = 0
-            self._refresh_segment_cache()
+            version = self._manifest.version
+            try:
+                execute_flush(
+                    frozen_memtable=frozen_memtable,
+                    frozen_wal=frozen_wal,
+                    data_dir=self._data_dir,
+                    schema=self._schema,
+                    manifest=self._manifest,
+                    delta_index=self._delta_index,
+                    new_wal_number=new_wal_number,
+                )
+            finally:
+                # Keep pending writes in the same WAL until manifest replacement.
+                # A later cleanup failure must not roll back a committed flush.
+                if self._manifest.version != version:
+                    self._memtable, self._wal = new_memtable, new_wal
+                    self._recovered_wal_bytes = 0
+                    self._refresh_segment_cache()
+                elif self._manifest.active_wal_number == new_wal_number:
+                    # save() failed before replacement, after staging file refs
+                    # and tombstones. Discard them before retrying this MemTable.
+                    manifest = Manifest.load(self._data_dir)
+                    for name in self._manifest.list_partitions():
+                        if not manifest.has_partition(name):
+                            manifest.add_partition(name)
+                    self._manifest = manifest
+                    self._delta_index = rebuild_delta_index(self._data_dir, manifest, self._pk_name)
 
         # ── Steps 5-7: async compaction + index build
         self._schedule_bg_maintenance()

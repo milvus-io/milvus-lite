@@ -95,16 +95,7 @@ def execute_recovery(
     _cleanup_orphan_files(data_dir, manifest)
 
     # ── Step 5: rebuild delta_index ─────────────────────────────
-    delta_files_per_partition: dict[str, List[str]] = {}
-    for partition, rels in manifest.get_all_delta_files().items():
-        abs_paths = [
-            _abs_partition_file(data_dir, partition, rel) for rel in rels
-        ]
-        # Filter out missing files (already warned in Step 3).
-        delta_files_per_partition[partition] = [
-            p for p in abs_paths if os.path.exists(p)
-        ]
-    delta_index = DeltaIndex.rebuild_from(pk_name, delta_files_per_partition)
+    delta_index = rebuild_delta_index(data_dir, manifest, pk_name)
 
     # ── next_wal_number ─────────────────────────────────────────
     next_wal_number = manifest.active_wal_number or 1
@@ -112,6 +103,15 @@ def execute_recovery(
         next_wal_number = found_wal_numbers[-1] + 1
 
     return memtable, delta_index, next_wal_number
+
+
+def rebuild_delta_index(data_dir: str, manifest: "Manifest", pk_name: str) -> DeltaIndex:
+    """Restore delete watermarks from the committed delta files."""
+    delta_files = {}
+    for partition, rels in manifest.get_all_delta_files().items():
+        paths = (_abs_partition_file(data_dir, partition, rel) for rel in rels)
+        delta_files[partition] = [path for path in paths if os.path.exists(path)]
+    return DeltaIndex.rebuild_from(pk_name, delta_files)
 
 
 # ---------------------------------------------------------------------------

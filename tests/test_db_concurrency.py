@@ -224,6 +224,37 @@ def test_failed_close_recovers_wal_once(tmp_path, schema, failure):
         assert sorted(hit["id"] for hit in hits[0]) == [1, 2]
 
 
+@pytest.mark.parametrize("operation", ["insert", "delete", "manifest"])
+def test_failed_flush_is_included_in_next_checkpoint(tmp_path, schema, operation):
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema)
+        col.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
+        if operation == "delete":
+            col.flush()
+            col.delete(pks=[1])
+        col._wait_for_bg()
+
+        target = {
+            "insert": "milvus_lite.engine.flush.write_data_file",
+            "delete": "milvus_lite.engine.flush.write_delta_file",
+            "manifest": "milvus_lite.storage.manifest.Manifest.save",
+        }[operation]
+        with patch(target, side_effect=OSError("write failed")):
+            with pytest.raises(OSError, match="write failed"):
+                col.flush()
+
+        col.insert([{"id": 2, "vec": [0, 1, 0, 0]}])
+        # Leave the WAL on disk after the retry commits its manifest.
+        with patch("os.remove", side_effect=PermissionError("unlink failed")):
+            with pytest.raises(PermissionError, match="unlink failed"):
+                db.rename_collection("docs", "renamed")
+
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.get_collection("docs")
+        expected = [2] if operation == "delete" else [1, 2]
+        assert sorted(r["id"] for r in col.query("id >= 0")) == expected
+
+
 def test_committed_drop_retries_cleanup_on_reopen(tmp_path, schema):
     staging = tmp_path / ".database-staging"
     with MilvusLite(str(tmp_path)) as db:
