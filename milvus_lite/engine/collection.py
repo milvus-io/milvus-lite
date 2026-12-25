@@ -51,7 +51,7 @@ from milvus_lite.engine.compaction import CompactionManager
 from milvus_lite.engine.flush import execute_flush
 from milvus_lite.engine.operation import DeleteOp, InsertOp, Operation
 from milvus_lite.engine.projection import build_projection_plan, project_record
-from milvus_lite.engine.recovery import execute_recovery, rebuild_delta_index
+from milvus_lite.engine.recovery import execute_recovery
 from milvus_lite.exceptions import (
     CollectionNotLoadedError,
     IndexAlreadyExistsError,
@@ -2020,19 +2020,14 @@ class Collection:
             finally:
                 # Keep pending writes in the same WAL until manifest replacement.
                 # A later cleanup failure must not roll back a committed flush.
-                if self._manifest.version != version:
+                if self._manifest.version != version and not self._manifest.needs_recovery:
+                    try:
+                        frozen_wal.close()
+                    except Exception:
+                        logger.exception("Failed to close committed WAL for %r", self._name)
                     self._memtable, self._wal = new_memtable, new_wal
                     self._recovered_wal_bytes = 0
                     self._refresh_segment_cache()
-                elif self._manifest.active_wal_number == new_wal_number:
-                    # save() failed before replacement, after staging file refs
-                    # and tombstones. Discard them before retrying this MemTable.
-                    manifest = Manifest.load(self._data_dir)
-                    for name in self._manifest.list_partitions():
-                        if not manifest.has_partition(name):
-                            manifest.add_partition(name)
-                    self._manifest = manifest
-                    self._delta_index = rebuild_delta_index(self._data_dir, manifest, self._pk_name)
 
         # ── Steps 5-7: async compaction + index build
         self._schedule_bg_maintenance()
@@ -2074,6 +2069,8 @@ class Collection:
         try:
             # Phase A: compaction (manifest + cache mutation) — under lock.
             with self._maintenance_lock:
+                if self._manifest.needs_recovery:
+                    return
                 for partition in self._manifest.list_partitions():
                     self._compaction_mgr.maybe_compact(
                         partition, self._manifest, self._delta_index
@@ -2342,6 +2339,7 @@ class Collection:
     def _check_open(self) -> None:
         if self._bg_closed:
             raise RuntimeError(f"Collection {self._name!r} is closed")
+        self._manifest.check_writable()
 
     def close(self) -> None:
         """Flush any pending state and shut down the WAL.
@@ -2350,26 +2348,36 @@ class Collection:
         in-flight background compaction/index tasks, then shuts down
         the background executor.
         """
-        # Invalidate this writer even on flush failure. Exit the executor
-        # context last so every closer joins the worker outside the write lock.
-        with self._bg_executor, self._write_lock:
-            if self._bg_closed:
-                return
-            # Flush can replace the active WAL before the manifest commits.
-            pending_wal = self._wal
-            try:
-                self.flush()
-                self._wal.close_and_delete()
-            except BaseException:
+        # Invalidate this writer even on flush failure, and join the worker
+        # outside the write lock without shutting it down if interrupted first.
+        should_shutdown = False
+        try:
+            with self._write_lock:
+                if self._bg_closed:
+                    should_shutdown = True
+                    return
+                # Flush can replace the active WAL before the manifest commits.
+                pending_wal = self._wal
                 try:
-                    pending_wal.close()
-                except Exception:
-                    logger.exception("Failed to close pending WAL for %r", self._name)
-                raise
-            finally:
-                # Synchronize invalidation with in-flight manifest updates.
-                with self._maintenance_lock:
-                    self._bg_closed = True
+                    if self._manifest.needs_recovery:
+                        pending_wal.close()
+                        return
+                    self.flush()
+                    self._wal.close_and_delete()
+                except BaseException:
+                    try:
+                        pending_wal.close()
+                    except Exception:
+                        logger.exception("Failed to close pending WAL for %r", self._name)
+                    raise
+                finally:
+                    # Synchronize invalidation with in-flight manifest updates.
+                    with self._maintenance_lock:
+                        self._bg_closed = True
+                    should_shutdown = True
+        finally:
+            if should_shutdown:
+                self._bg_executor.shutdown(wait=True)
 
     # ── introspection ───────────────────────────────────────────
 

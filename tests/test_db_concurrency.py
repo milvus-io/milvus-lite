@@ -255,6 +255,110 @@ def test_failed_flush_is_included_in_next_checkpoint(tmp_path, schema, operation
         assert sorted(r["id"] for r in col.query("id >= 0")) == expected
 
 
+@pytest.mark.parametrize("fault", ["append", "save", "replaced", "unknown", "delta"])
+def test_flush_interruption_preserves_checkpoint(tmp_path, schema, fault):
+    def row(pk):
+        return {"id": pk, "vec": [1, 0, 0, 0]}
+
+    def interrupt_after(fn):
+        def interrupted(*args):
+            fn(*args)
+            raise KeyboardInterrupt()
+
+        return interrupted
+
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema)
+        col.insert([row(0), row(1)])
+        col.flush()
+        col.delete(pks=[0])
+        col.flush()
+        col._wait_for_bg()
+        col.insert([row(2)])
+        col.delete(pks=[1])
+
+        manifest = col._manifest
+        if fault == "append":
+            failure = patch.object(manifest, "add_data_file", interrupt_after(manifest.add_data_file))
+        elif fault == "save":
+            failure = patch.object(manifest, "save", side_effect=KeyboardInterrupt)
+        elif fault == "delta":
+            failure = patch.object(col._delta_index, "add_table", side_effect=KeyboardInterrupt)
+        else:
+            failure = patch("os.replace", interrupt_after(os.replace))
+
+        # Rollback must work even if historical files cannot be read.
+        with (
+            patch.object(type(manifest), "load", side_effect=AssertionError("reloaded manifest")),
+            patch("milvus_lite.storage.delta_index.read_delta_file", side_effect=AssertionError("reread delta")),
+            failure,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            if fault == "unknown":
+                with patch("json.load", side_effect=OSError("unavailable")):
+                    col.flush()
+            else:
+                col.flush()
+
+        assert col.num_entities == 1
+        if fault in ("unknown", "delta"):
+            with pytest.raises(RuntimeError, match="reopen"):
+                col.insert([row(3)])
+            expected = [2]
+        else:
+            col.insert([row(3)])
+            col.flush()
+            expected = [2, 3]
+
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.get_collection("docs")
+        assert sorted(r["id"] for r in col.query("id >= 0")) == expected
+
+
+def test_fsync_dir_failure_closes_committed_wal(tmp_path, schema):
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema)
+        col.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
+        frozen_wal = col._wal
+        with patch("milvus_lite.storage.manifest.fsync_directory", side_effect=OSError("fsync failed")):
+            with pytest.raises(OSError, match="fsync failed"):
+                col.flush()
+        assert col._wal is not frozen_wal
+        assert frozen_wal._data_sink is None and frozen_wal._delta_sink is None
+        col.insert([{"id": 2, "vec": [1, 0, 0, 0]}])
+        col.flush()
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.get_collection("docs")
+        assert sorted(r["id"] for r in col.query("id >= 0")) == [1, 2]
+
+
+def test_interrupted_close_before_write_lock_preserves_cached_collection(tmp_path, schema):
+    class InterruptingLock:
+        def __enter__(self):
+            raise KeyboardInterrupt()
+
+        def __exit__(self, *args):
+            return False
+
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema)
+        col.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
+        col.flush()
+        real_lock = col._write_lock
+        col._write_lock = InterruptingLock()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                db.rename_collection("docs", "docs2")
+        finally:
+            col._write_lock = real_lock
+        assert db.get_collection("docs") is col
+        col.insert([{"id": 2, "vec": [1, 0, 0, 0]}])
+        col.flush()
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.get_collection("docs")
+        assert sorted(r["id"] for r in col.query("id >= 0")) == [1, 2]
+
+
 def test_committed_drop_retries_cleanup_on_reopen(tmp_path, schema):
     staging = tmp_path / ".database-staging"
     with MilvusLite(str(tmp_path)) as db:

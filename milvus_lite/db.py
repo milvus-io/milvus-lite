@@ -774,9 +774,16 @@ class MilvusLite:
 
     def _close_collection(self, key: _CollectionKey) -> None:
         with self._lock:
-            col = self._collections.pop(key, None)
-        if col is not None:
+            col = self._collections.get(key)
+        if col is None:
+            return
+        try:
             col.close()
+        finally:
+            if col._bg_closed:
+                with self._lock:
+                    if self._collections.get(key) is col:
+                        del self._collections[key]
 
     @staticmethod
     def _normalize_database_name(name: Optional[str]) -> str:
