@@ -1,8 +1,4 @@
-"""Executable gaps in database-name compatibility with upstream Milvus.
-
-The naming cases execute only the upstream
-``test_milvus_client_create_database_invalid_db_name`` create scenario.
-"""
+"""Database name and connection compatibility with upstream Milvus."""
 
 import shutil
 import sys
@@ -72,22 +68,27 @@ def database_client(grpc_server):
         client.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason=(
-        "Upstream Milvus rejects names outside its identifier grammar, while "
-        "Milvus Lite currently accepts filesystem-safe names"
-    ),
-)
+@pytest.mark.parametrize("operation", ["create_database", "drop_database"])
+@pytest.mark.parametrize("database_name", ["12-s", "12 s", "(mn)", "中文", "%$#", "  "])
+def test_database_rejects_upstream_invalid_names(
+    database_client, operation, database_name
+):
+    databases_before = database_client.list_databases()
+    with pytest.raises(MilvusException) as exc:
+        getattr(database_client, operation)(database_name)
+
+    assert exc.value.code == 802
+    assert exc.value.message == (
+        "the first character of a database name must be an underscore or letter: "
+        f"invalid database name[database={database_name}]"
+    )
+    assert database_client.list_databases() == databases_before
+
+
 @pytest.mark.parametrize(
     "database_name",
     [
-        "12-s",
-        "12 s",
-        "(mn)",
         "中文",
-        "%$#",
         pytest.param(
             "  ",
             marks=pytest.mark.skipif(
@@ -97,18 +98,26 @@ def database_client(grpc_server):
         ),
     ],
 )
-def test_create_database_rejects_upstream_invalid_names(
-    database_client,
-    database_name,
-):
-    databases_before = database_client.list_databases()
+def test_legacy_database_can_be_described_and_dropped(tmp_path, database_name):
+    # Older releases could persist these names. Use the default database
+    # for RPC metadata and pass the legacy name in the request body.
+    legacy_dir = tmp_path / "databases" / database_name
+    (legacy_dir / "collections").mkdir(parents=True)
+    (legacy_dir / "database_properties.json").write_text('{"timezone":"UTC"}', encoding="utf-8")
+    server, db, port = start_server_in_thread(str(tmp_path))
     try:
-        database_client.create_database(database_name)
-    except MilvusException:
-        assert database_client.list_databases() == databases_before
-        return
-
-    pytest.fail("Milvus Lite accepted upstream-invalid database name")
+        client = MilvusClient(uri=f"http://127.0.0.1:{port}")
+        try:
+            assert database_name in client.list_databases()
+            assert client.describe_database(database_name)["timezone"] == "UTC"
+            client.drop_database(database_name)
+            assert database_name not in client.list_databases()
+            assert not legacy_dir.exists()
+        finally:
+            client.close()
+    finally:
+        server.stop(grace=2).wait()
+        db.close()
 
 
 @pytest.mark.xfail(

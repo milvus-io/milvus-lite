@@ -10,6 +10,7 @@ Validates that:
 
 import pytest
 from pymilvus import DataType, MilvusClient
+from pymilvus.grpc_gen import common_pb2
 
 from milvus_lite.adapter.grpc.errors import (
     LEGACY_COLLECTION_NOT_EXISTS,
@@ -21,6 +22,7 @@ from milvus_lite.adapter.grpc.errors import (
 from milvus_lite.exceptions import (
     CollectionNotFoundError,
     CollectionNotLoadedError,
+    InvalidDatabaseNameError,
     SchemaValidationError,
 )
 
@@ -49,6 +51,14 @@ def test_schema_validation_code():
     kw = to_status_kwargs(exc)
     assert kw["error_code"] == LEGACY_ILLEGAL_ARGUMENT        # 6
     assert "bad schema" in kw["reason"]
+
+
+def test_invalid_database_name_is_non_retriable_input_error():
+    status = common_pb2.Status(**to_status_kwargs(InvalidDatabaseNameError("bad name")))
+    assert status.code == 802
+    assert status.error_code == LEGACY_ILLEGAL_ARGUMENT
+    assert status.extra_info["is_input_error"] == "true"
+    assert not status.retriable
 
 
 def test_unknown_exception_maps_to_unexpected():
