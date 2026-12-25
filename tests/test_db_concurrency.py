@@ -186,6 +186,44 @@ def test_failed_close_retires_old_writer_before_reopen(tmp_path, schema, operati
         assert db.get_collection("docs").get([1])[0]["id"] == 1
 
 
+@pytest.mark.parametrize("failure", ["rotation", "manifest", "unlink"])
+def test_failed_close_recovers_wal_once(tmp_path, schema, failure):
+    with MilvusLite(str(tmp_path)) as db:
+        old = db.create_collection("docs", schema)
+        old.insert([{"id": 0, "vec": [1, 0, 0, 0]}])
+        old.flush()
+        old._wait_for_bg()
+        old.insert([{"id": 1, "vec": [0, 1, 0, 0]}])
+        old.delete(pks=[0])
+        sinks = old._wal._data_sink, old._wal._delta_sink
+
+        error = OSError("injected")
+        if failure == "rotation":
+            fault = patch("milvus_lite.engine.collection.WAL", side_effect=error)
+        elif failure == "manifest":
+            fault = patch.object(old._manifest, "save", side_effect=error)
+        else:
+            fault = patch("os.remove", side_effect=error)
+        with fault, pytest.raises(OSError, match="injected"):
+            db.rename_collection("docs", "renamed")
+
+        assert all(sink.closed for sink in sinks)
+        files = list(tmp_path.rglob("wal_*.arrow"))
+        assert len(files) == 2
+        expected_bytes = 0 if failure == "unlink" else sum(f.stat().st_size for f in files)
+        current = db.get_collection("docs")
+        assert current.num_entities == 1
+        assert current._recovered_wal_bytes == expected_bytes
+        current.insert([{"id": 2, "vec": [0, 0, 1, 0]}])
+        current.flush()
+
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.get_collection("docs")
+        assert sorted(r["id"] for r in col.query("id >= 0")) == [1, 2]
+        hits = col.search([[1, 0, 0, 0]], top_k=10, metric_type="L2")
+        assert sorted(hit["id"] for hit in hits[0]) == [1, 2]
+
+
 def test_committed_drop_retries_cleanup_on_reopen(tmp_path, schema):
     staging = tmp_path / ".database-staging"
     with MilvusLite(str(tmp_path)) as db:

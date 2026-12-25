@@ -251,9 +251,10 @@ class Collection:
         ) + 1
 
         wal_dir = os.path.join(data_dir, "wal")
-        # Recovery may leave several WAL pairs, including after repeated restarts.
-        # They remain part of the budget until a successful checkpoint deletes them.
-        self._recovered_wal_bytes = WAL.existing_size_bytes(wal_dir)
+        # Count only WALs eligible for replay, even if checkpoint cleanup failed.
+        self._recovered_wal_bytes = WAL.existing_size_bytes(
+            wal_dir, min_number=self._manifest.active_wal_number,
+        )
         self._wal = WAL(
             wal_dir=wal_dir,
             wal_data_schema=self._wal_data_schema,
@@ -2340,9 +2341,17 @@ class Collection:
         with self._bg_executor, self._write_lock:
             if self._bg_closed:
                 return
+            # Flush can replace the active WAL before the manifest commits.
+            pending_wal = self._wal
             try:
                 self.flush()
                 self._wal.close_and_delete()
+            except BaseException:
+                try:
+                    pending_wal.close()
+                except Exception:
+                    logger.exception("Failed to close pending WAL for %r", self._name)
+                raise
             finally:
                 # Synchronize invalidation with in-flight manifest updates.
                 with self._maintenance_lock:
