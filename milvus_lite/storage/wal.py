@@ -145,10 +145,10 @@ class WAL:
         return self._data_size_bytes + self._delta_size_bytes
 
     @staticmethod
-    def existing_size_bytes(wal_dir: str) -> int:
-        """Size of all existing WAL pairs; called once when opening a collection."""
+    def existing_size_bytes(wal_dir: str, *, min_number: Optional[int] = None) -> int:
+        """Size of WAL pairs at or above the recovery boundary."""
         total = 0
-        for number in WAL.find_wal_files(wal_dir):
+        for number in WAL.find_wal_files(wal_dir, min_number=min_number):
             for template in (WAL_DATA_TEMPLATE, WAL_DELTA_TEMPLATE):
                 path = os.path.join(wal_dir, template.format(n=number, w=SEQ_FORMAT_WIDTH))
                 if os.path.exists(path):
@@ -225,7 +225,11 @@ class WAL:
     # ── lifecycle ───────────────────────────────────────────────
 
     def close_and_delete(self) -> None:
-        """Close writers, fsync (if sync_mode requires), and delete both WAL files.
+        """Close and remove a checkpointed WAL pair."""
+        self.close(delete=True)
+
+    def close(self, *, delete: bool = False) -> None:
+        """Finalize both streams, retaining their files for recovery by default.
 
         Idempotent and exception-safe: every cleanup step is attempted
         regardless of earlier failures, exceptions are collected, and the
@@ -271,20 +275,11 @@ class WAL:
         self._delta_writer = None
         self._delta_sink = None
 
-        # File deletion happens unconditionally — orphan WAL files are worse
-        # than a noisy close. The manifest already says these are gone (we
-        # only get here from flush Step 6, after manifest commit).
-        data_path = os.path.join(
-            self.wal_dir,
-            WAL_DATA_TEMPLATE.format(n=self._number, w=SEQ_FORMAT_WIDTH),
-        )
-        delta_path = os.path.join(
-            self.wal_dir,
-            WAL_DELTA_TEMPLATE.format(n=self._number, w=SEQ_FORMAT_WIDTH),
-        )
-        for path in (data_path, delta_path):
-            if os.path.exists(path):
-                _safe(lambda p=path: os.remove(p))
+        if delete:
+            for template in (WAL_DATA_TEMPLATE, WAL_DELTA_TEMPLATE):
+                path = os.path.join(self.wal_dir, template.format(n=self._number, w=SEQ_FORMAT_WIDTH))
+                if os.path.exists(path):
+                    _safe(lambda p=path: os.remove(p))
 
         if errors:
             raise errors[0]
@@ -292,8 +287,8 @@ class WAL:
     # ── static helpers ──────────────────────────────────────────
 
     @staticmethod
-    def find_wal_files(wal_dir: str) -> List[int]:
-        """Scan *wal_dir* and return a sorted list of WAL numbers found."""
+    def find_wal_files(wal_dir: str, *, min_number: Optional[int] = None) -> List[int]:
+        """Return sorted WAL numbers, optionally starting at *min_number* (inclusive)."""
         if not os.path.exists(wal_dir):
             return []
 
@@ -304,7 +299,7 @@ class WAL:
             if m:
                 numbers.add(int(m.group(2)))
 
-        return sorted(numbers)
+        return sorted(n for n in numbers if min_number is None or n >= min_number)
 
     @staticmethod
     def recover(

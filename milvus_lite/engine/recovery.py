@@ -2,7 +2,7 @@
 
 Pre-condition: caller has already loaded the Manifest (Step 1).
 
-Step 2: Replay any WAL files found on disk into a fresh MemTable, in
+Step 2: Replay uncheckpointed WAL files into a fresh MemTable, in
         _seq order via replay_wal_operations().
 Step 3: Verify Manifest's data/delta files exist on disk; warn on
         mismatches but accept them as a sign of a compaction-mid-crash.
@@ -61,7 +61,8 @@ def execute_recovery(
     memtable = MemTable(schema)
 
     # ── Step 2: replay WAL ──────────────────────────────────────
-    found_wal_numbers = WAL.find_wal_files(wal_dir)
+    # A failed unlink can leave older WALs whose rows are already in Parquet.
+    found_wal_numbers = WAL.find_wal_files(wal_dir, min_number=manifest.active_wal_number)
     for n in found_wal_numbers:
         for op in replay_wal_operations(wal_dir, n, pk_name):
             if isinstance(op, InsertOp):
@@ -106,12 +107,9 @@ def execute_recovery(
     delta_index = DeltaIndex.rebuild_from(pk_name, delta_files_per_partition)
 
     # ── next_wal_number ─────────────────────────────────────────
-    candidates = []
+    next_wal_number = manifest.active_wal_number or 1
     if found_wal_numbers:
-        candidates.append(max(found_wal_numbers) + 1)
-    if manifest.active_wal_number is not None:
-        candidates.append(manifest.active_wal_number)
-    next_wal_number = max(candidates) if candidates else 1
+        next_wal_number = found_wal_numbers[-1] + 1
 
     return memtable, delta_index, next_wal_number
 
