@@ -36,6 +36,7 @@ def _create_dynamic_collection(client, name):
             "payload": {"items": [{"score": 2}]},
             "nullable": None,
             "array_field": [0, 1, 2],
+            "mixed": [0],
         },
         {
             "id": 2,
@@ -49,6 +50,7 @@ def _create_dynamic_collection(client, name):
             "tags": [2, 3],
             "payload": {"items": [{"score": 0}]},
             "array_field": [1, 2],
+            "mixed": "[0]",
         },
         {
             "id": 3,
@@ -123,6 +125,9 @@ def test_dynamic_wildcard_preserves_all_json_types(milvus_client, fields):
         ('payload["items"][99]["score"] > 0', set()),
         ('payload["missing"][0] > 0', set()),
         ('source[0] == "f"', set()),
+        ("mixed[0] == 0", {1}),
+        ("array_contains(mixed, 0)", {1}),
+        ("array_length(mixed) == 1", {1}),
         ("array_contains(array_field, 0)", {1}),
         ("array_contains_all(array_field, [1, 2])", {1, 2}),
         ("array_contains_any(array_field, [0, 9])", {1}),

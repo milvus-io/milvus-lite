@@ -248,12 +248,7 @@ def _eval_row(node, row: dict) -> Any:
         return d.get(node.key)
 
     if isinstance(node, PathAccess):
-        value = _eval_row(node.base, row)
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                return None
+        value = _eval_container(node.base, row)
         for part in node.path:
             if isinstance(part, str):
                 if not isinstance(value, dict):
@@ -328,13 +323,8 @@ def _eval_row(node, row: dict) -> Any:
 
     # ── Array functions ─────────────────────────────────────────
     if isinstance(node, ArrayContainsOp):
-        arr = _eval_row(node.value, row)
-        if isinstance(arr, str):
-            try:
-                arr = json.loads(arr)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                return False
-        if arr is None or not isinstance(arr, (list, tuple)):
+        arr = _eval_container(node.value, row)
+        if not isinstance(arr, (list, tuple)):
             return False
         if node.mode == "any_one":
             # array_contains(field, single_value)
@@ -352,14 +342,21 @@ def _eval_row(node, row: dict) -> Any:
         return any(t in arr for t in targets)
 
     if isinstance(node, ArrayLengthOp):
-        arr = _eval_row(node.value, row)
-        if isinstance(arr, str):
-            try:
-                arr = json.loads(arr)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                return 0
-        if arr is None or not isinstance(arr, (list, tuple)):
+        arr = _eval_container(node.value, row)
+        if not isinstance(arr, (list, tuple)):
             return 0
         return len(arr)
 
     raise TypeError(f"unknown AST node: {type(node).__name__}")
+
+
+def _eval_container(node, row: dict) -> Any:
+    value = _eval_row(node, row)
+    # A JSON column is stored as text. Values read from $meta or a nested
+    # path have already been decoded, so a string there is a JSON scalar.
+    if isinstance(node, FieldRef) and isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value

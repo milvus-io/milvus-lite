@@ -183,3 +183,69 @@ def test_sustained_readers_with_single_writer_flush_and_compaction(
         assert {row["id"] for row in rows_after_reopen} == set(expected_snapshot)
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("budget", ["MEMTABLE_MEMORY_LIMIT", "WAL_SIZE_LIMIT"])
+def test_budget_flush_cannot_split_wal_and_memtable(tmp_path, schema, monkeypatch, budget):
+    """Pause writer 1 after WAL append. Writer 2 must not rotate its WAL."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from tests.engine.test_crash_recovery import _simulate_crash
+
+    monkeypatch.setattr(f"milvus_lite.engine.collection.{budget}", 1)
+    col = Collection("c", str(tmp_path), schema)
+    appended, resume, started = (threading.Event() for _ in range(3))
+    append = col._wal.write_insert
+
+    def pause_first(batch):
+        append(batch)
+        if batch.column("id")[0].as_py() == 1:
+            appended.set()
+            assert resume.wait(10)
+
+    def second_writer():
+        started.set()
+        return col.insert([_record(2, 1)])
+
+    monkeypatch.setattr(col._wal, "write_insert", pause_first)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(col.insert, [_record(1, 1)])
+        try:
+            assert appended.wait(5)
+            second = pool.submit(second_writer)
+            assert started.wait(5)
+            # Give an unprotected writer time to flush the shared WAL.
+            wait([second], timeout=0.25)
+        finally:
+            resume.set()
+        assert first.result(5) == [1]
+        assert second.result(5) == [2]
+
+    _simulate_crash(col)
+    reopened = Collection("c", str(tmp_path), schema)
+    try:
+        assert [r["id"] for r in reopened.get([1, 2])] == [1, 2]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("read", [
+    pytest.param(lambda c: c.get([1]), id="get"),
+    pytest.param(lambda c: c.query("id == 1"), id="query"),
+    pytest.param(lambda c: c.search([_vec(1, 1)], top_k=1)[0], id="search"),
+])
+def test_read_pins_memtable_across_flush(tmp_path, schema, monkeypatch, read):
+    col = Collection("c", str(tmp_path), schema)
+    snapshot = col._read_snapshot
+
+    def flush_after_snapshot():
+        result = snapshot()
+        col.flush()
+        return result
+
+    try:
+        col.insert([_record(1, 1)])
+        monkeypatch.setattr(col, "_read_snapshot", flush_after_snapshot)
+        assert [r["id"] for r in read(col)] == [1]
+    finally:
+        col.close()

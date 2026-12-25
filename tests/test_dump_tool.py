@@ -25,19 +25,30 @@ class _FakeIterator:
         self.closed = True
 
 
-class _FakeCollection:
-    last = None
+class _FakeCollectionSchema:
+    @classmethod
+    def construct_from_dict(cls, raw):
+        return SimpleNamespace(
+            auto_id=raw.get("auto_id", False),
+            primary_field=SimpleNamespace(
+                name="id", auto_id=raw.get("auto_id", False)
+            ),
+            fields=[
+                SimpleNamespace(name="id", dtype="INT64"),
+                SimpleNamespace(name="vec", dtype="FLOAT_VECTOR"),
+                SimpleNamespace(name="text", dtype="VARCHAR"),
+            ],
+        )
 
-    def __init__(self, name, using=None):
-        self.name = name
-        self.using = using
-        self.primary_field = SimpleNamespace(name="id", auto_id=True)
-        self.schema = SimpleNamespace(fields=[
-            SimpleNamespace(name="id", dtype="INT64"),
-            SimpleNamespace(name="vec", dtype="FLOAT_VECTOR"),
-            SimpleNamespace(name="text", dtype="VARCHAR"),
-        ])
-        self.loaded = False
+
+class _FakeMilvusClient:
+    instances = []
+
+    def __init__(self, uri=None, *, existing_collections=("docs",)):
+        self.uri = uri
+        self.existing_collections = set(existing_collections)
+        self.loaded_collections = []
+        self.closed = False
         self.iterator = _FakeIterator([
             [
                 {"id": 10, "vec": [1.0, 0.0], "text": "a"},
@@ -47,37 +58,31 @@ class _FakeCollection:
                 {"id": 12, "vec": [0.5, 0.5], "text": "c"},
             ],
         ])
-        _FakeCollection.last = self
+        _FakeMilvusClient.instances.append(self)
 
-    def load(self):
-        self.loaded = True
+    def has_collection(self, name):
+        return name in self.existing_collections
 
-    def query(self, expr, output_fields=None):
-        assert expr == ""
+    def load_collection(self, name):
+        self.loaded_collections.append(name)
+
+    def describe_collection(self, name):
+        return {"collection_name": name, "auto_id": True}
+
+    def query(self, collection_name, filter="", output_fields=None):
+        assert collection_name == "docs"
+        assert filter == ""
         assert output_fields == ["count(*)"]
         return [{"count(*)": 3}]
 
-    def query_iterator(self, batch_size=None, output_fields=None):
+    def query_iterator(self, collection_name, batch_size=None, output_fields=None):
+        assert collection_name == "docs"
         assert batch_size == 2
         assert output_fields == ["*"]
         return self.iterator
 
-
-class _FakeConnections:
-    def __init__(self):
-        self.connected = []
-        self.disconnected = []
-
-    def connect(self, alias, uri=None):
-        self.connected.append((alias, uri))
-
-    def disconnect(self, alias):
-        self.disconnected.append(alias)
-
-
-class _FakeUtility:
-    def has_collection(self, name, using=None):
-        return name == "docs" and using == cmdline.DUMP_ALIAS
+    def close(self):
+        self.closed = True
 
 
 class _FakeDataType:
@@ -110,21 +115,20 @@ class _FakeWriter:
 
 @pytest.fixture
 def fake_dump_deps(monkeypatch):
-    connections = _FakeConnections()
-    api = SimpleNamespace(
-        Collection=_FakeCollection,
-        DataType=_FakeDataType,
-        connections=connections,
-        utility=_FakeUtility(),
-    )
+    _FakeMilvusClient.instances = []
     _FakeWriter.instances = []
+    api = SimpleNamespace(
+        CollectionSchema=_FakeCollectionSchema,
+        DataType=_FakeDataType,
+        MilvusClient=_FakeMilvusClient,
+    )
     monkeypatch.setattr(cmdline, "_load_pymilvus_api", lambda: api)
     monkeypatch.setattr(
         cmdline,
         "_load_bulk_writer",
         lambda: (_FakeWriter, _FakeBulkFileType),
     )
-    return connections
+    return _FakeMilvusClient.instances
 
 
 def test_dump_collection_writes_rows_and_drops_auto_id(tmp_path, fake_dump_deps):
@@ -145,12 +149,12 @@ def test_dump_collection_writes_rows_and_drops_auto_id(tmp_path, fake_dump_deps)
         "path": str(out_path),
         "row_count": 3,
     }
-    assert fake_dump_deps.connected == [
-        (cmdline.DUMP_ALIAS, str(db_path)),
-    ]
-    assert fake_dump_deps.disconnected == [cmdline.DUMP_ALIAS]
-    assert _FakeCollection.last.loaded is True
-    assert _FakeCollection.last.iterator.closed is True
+    assert len(fake_dump_deps) == 1
+    client = fake_dump_deps[0]
+    assert client.uri == str(db_path)
+    assert client.loaded_collections == ["docs"]
+    assert client.iterator.closed is True
+    assert client.closed is True
 
     writer = _FakeWriter.instances[0]
     assert writer.local_path == str(out_path)
@@ -176,9 +180,9 @@ def test_dump_collection_accepts_uri_without_local_path(tmp_path, fake_dump_deps
     )
 
     assert summary["row_count"] == 3
-    assert fake_dump_deps.connected == [
-        (cmdline.DUMP_ALIAS, "http://127.0.0.1:19530"),
-    ]
+    assert len(fake_dump_deps) == 1
+    assert fake_dump_deps[0].uri == "http://127.0.0.1:19530"
+    assert fake_dump_deps[0].closed is True
 
 
 def test_dump_collection_rejects_missing_db_file(tmp_path):
@@ -193,12 +197,13 @@ def test_dump_collection_rejects_missing_db_file(tmp_path):
 def test_dump_collection_rejects_unknown_collection(tmp_path, monkeypatch):
     db_path = tmp_path / "demo.db"
     db_path.mkdir()
-    connections = _FakeConnections()
+    _FakeMilvusClient.instances = []
     api = SimpleNamespace(
-        Collection=_FakeCollection,
+        CollectionSchema=_FakeCollectionSchema,
         DataType=_FakeDataType,
-        connections=connections,
-        utility=SimpleNamespace(has_collection=lambda name, using=None: False),
+        MilvusClient=lambda uri=None: _FakeMilvusClient(
+            uri=uri, existing_collections=()
+        ),
     )
     monkeypatch.setattr(cmdline, "_load_pymilvus_api", lambda: api)
     monkeypatch.setattr(
@@ -210,7 +215,53 @@ def test_dump_collection_rejects_unknown_collection(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Collection: docs not exists"):
         cmdline.dump_collection(str(db_path), "docs", str(tmp_path / "dump"))
 
-    assert connections.disconnected == [cmdline.DUMP_ALIAS]
+    assert len(_FakeMilvusClient.instances) == 1
+    assert _FakeMilvusClient.instances[0].closed is True
+
+
+def test_dump_collection_end_to_end_with_real_milvus_client(tmp_path, monkeypatch):
+    """Exercise real MilvusClient + CollectionSchema without ORM deprecation warnings."""
+    pymilvus = pytest.importorskip("pymilvus")
+    from pymilvus import MilvusClient
+
+    db_path = tmp_path / "e2e.db"
+    out_path = tmp_path / "dump"
+
+    client = MilvusClient(str(db_path))
+    try:
+        client.create_collection("docs", dimension=2, auto_id=True)
+        client.insert(
+            "docs",
+            [
+                {"vector": [1.0, 0.0], "text": "hello"},
+                {"vector": [0.0, 1.0], "text": "world"},
+            ],
+        )
+    finally:
+        client.close()
+
+    _FakeWriter.instances = []
+    monkeypatch.setattr(
+        cmdline,
+        "_load_bulk_writer",
+        lambda: (_FakeWriter, _FakeBulkFileType),
+    )
+
+    summary = cmdline.dump_collection(
+        str(db_path), "docs", str(out_path), batch_size=1
+    )
+
+    assert summary == {
+        "collection": "docs",
+        "path": str(out_path),
+        "row_count": 2,
+    }
+    writer = _FakeWriter.instances[0]
+    assert isinstance(writer.schema, pymilvus.CollectionSchema)
+    assert writer.committed is True
+    assert len(writer.rows) == 2
+    assert all("id" not in row for row in writer.rows)
+    assert {row["text"] for row in writer.rows} == {"hello", "world"}
 
 
 def test_main_dispatches_dump(monkeypatch, tmp_path, capsys):
