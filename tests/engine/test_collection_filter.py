@@ -290,6 +290,72 @@ def test_query_after_flush(col):
     assert ids == {"a", "b", "e"}
 
 
+def test_flushed_cursor_page_does_not_allocate_for_the_whole_collection(col):
+    """A small page near the end should not rebuild all candidates (#402)."""
+    import tracemalloc
+
+    if tracemalloc.is_tracing():
+        pytest.skip("A process-wide trace is already active")
+
+    col.insert([
+        {"id": f"doc-{i:04d}", "vec": [1.0] * 4, "age": i,
+         "score": 1.0, "active": True, "category": "tech"}
+        for i in reversed(range(4096))
+    ])
+    col.flush()
+    # Warm up the first page before measuring a subsequent cursor seek.
+    col.query(output_fields=["id"], order_by_pk=True, limit=3)
+    tracemalloc.start()
+    try:
+        page = col.query(
+            'id > "doc-4092"', output_fields=["id"], order_by_pk=True, limit=3,
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert page == [{"id": "doc-4093"}, {"id": "doc-4094"}, {"id": "doc-4095"}]
+    assert peak < 256 * 1024
+
+
+def test_flushed_cursor_resolves_updates_before_pagination(col):
+    _populate(col)
+    col.flush()
+    col.upsert([{"id": "c", "age": 31}])
+    col.delete(["b"])
+    col.flush()
+    opts = dict(output_fields=["age"], order_by_pk=True, limit=2)
+    assert col.query('id > "a"', **opts) == [
+        {"id": "c", "age": 31}, {"id": "d", "age": 50},
+    ]
+    assert col.query(offset=2, **opts) == [
+        {"id": "d", "age": 50}, {"id": "e", "age": 70},
+    ]
+    assert col.query('id > "a" and age > 50', **opts) == [{"id": "e", "age": 70}]
+    # The ordering cache must not hide a pending delete between pages.
+    col.delete(["d"])
+    assert col.query('id > "c"', **opts) == [{"id": "e", "age": 70}]
+
+
+def test_flushed_cursor_merges_only_selected_partitions(tmp_path):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="key", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=4),
+    ])
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        for name, keys in [("a", [7, 0, 2]), ("b", [4, 1]), ("c", [3])]:
+            col.create_partition(name)
+            col.insert([{"key": i, "vec": [1.0] * 4} for i in keys], partition_name=name)
+        col.flush()
+        page = col.query(
+            "key > 0", partition_names=["a", "b"], output_fields=["key"],
+            order_by_pk=True, offset=1, limit=2,
+        )
+        assert page == [{"key": 2}, {"key": 4}]
+    finally:
+        col.close()
+
+
 def test_query_mixed_memtable_segment(col):
     """Half flushed, half in MemTable — query unions both."""
     col.insert([
