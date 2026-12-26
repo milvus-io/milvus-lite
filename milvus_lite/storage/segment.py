@@ -24,7 +24,8 @@ attaches one.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from bisect import bisect_right
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -63,6 +64,7 @@ class Segment:
         "vector_null_mask",
         "table",
         "pk_to_row",
+        "_sorted_pks",
         "index",
         "indexes",
         "scalar_indexes",
@@ -103,6 +105,7 @@ class Segment:
                 vectors, vector_null_mask,
             )
         self.pk_to_row: Dict[Any, int] = {pk: i for i, pk in enumerate(pks)}
+        self._sorted_pks: Optional[List[Any]] = None
         # Phase 9.2 / Phase 18: per-field attached indexes.
         # self.index is backward-compat shortcut (first/only index).
         # self.indexes maps field_name → VectorIndex.
@@ -153,6 +156,16 @@ class Segment:
     def find_row(self, pk_value: Any) -> Optional[int]:
         """Return the row index for *pk_value*, or None."""
         return self.pk_to_row.get(pk_value)
+
+    def iter_pks_after(self, after: Any) -> Iterator[Any]:
+        """Seek an exclusive cursor without copying the remaining keys."""
+        # Immutable segment: sort once on demand, keeping only references.
+        if self._sorted_pks is None:
+            self._sorted_pks = sorted(self.pk_to_row)
+        keys = self._sorted_pks
+        start = bisect_right(keys, after) if after is not None else 0
+        for i in range(start, len(keys)):
+            yield keys[i]
 
     def row_to_dict(self, row_idx: int) -> dict:
         """Materialize a row as a dict (excluding _seq).
