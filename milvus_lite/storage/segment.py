@@ -12,8 +12,9 @@ Why pre-extract numpy arrays at load time:
     - pks and seqs are used by the bitmap pipeline (dedup + tombstone
       check), also per-search.
 
-The original pa.Table is retained so that returning entity fields
-(non-vector columns) for top-k results doesn't require a second read.
+The Arrow table is retained for entity projection. Dense vector columns
+are coalesced on first use so the table and the NumPy search matrix can
+share the same float32 buffer.
 
 Phase 9.2: Each Segment may carry an attached VectorIndex. The index
 is bound 1:1 to the segment and shares its lifetime — when the segment
@@ -24,6 +25,7 @@ attaches one.
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -50,7 +52,7 @@ class Segment:
                    uniform handling)
         seqs:      np.ndarray[uint64], shape (N,)
         vectors:   np.ndarray[float32], shape (N, dim)
-        table:     original pa.Table for entity-field extraction
+        table:     pa.Table for entity-field extraction
         pk_to_row: {pk_value: row_index} for O(1) point reads
     """
 
@@ -70,6 +72,7 @@ class Segment:
         "_pk_field",
         "_vector_field",
         "_vector_data_by_field",
+        "_vector_data_lock",
     )
 
     def __init__(
@@ -95,6 +98,7 @@ class Segment:
         # Boolean mask: True = vector is valid, False = null vector.
         # None means all vectors are valid (no nullable vector field).
         self.vector_null_mask = vector_null_mask
+        self._vector_data_lock = threading.Lock()
         self._vector_data_by_field: Dict[
             str, Tuple[np.ndarray, Optional[np.ndarray]]
         ] = {}
@@ -132,7 +136,7 @@ class Segment:
         pks = table.column(pk_field).to_pylist()
         seqs = np.asarray(table.column("_seq").to_pylist(), dtype=np.uint64)
         if vector_field is not None:
-            vectors, null_mask = _extract_vector_array(table.column(vector_field))
+            table, vectors, null_mask = _extract_vector_array(table, vector_field)
         else:
             vectors = np.zeros((len(pks), 0), dtype=np.float32)
             null_mask = None
@@ -162,10 +166,11 @@ class Segment:
         """
         result: dict = {}
         meta_raw = None
-        for name in self.table.schema.names:
+        table = self.table
+        for name in table.schema.names:
             if name == "_seq":
                 continue
-            val = self.table.column(name)[row_idx].as_py()
+            val = table.column(name)[row_idx].as_py()
             if name == "$meta":
                 meta_raw = val
             result[name] = val
@@ -317,10 +322,20 @@ class Segment:
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """Return vectors and null mask for a dense vector field."""
         cached = self._vector_data_by_field.get(field_name)
-        if cached is None:
-            cached = _extract_vector_array(self.table.column(field_name))
-            self._vector_data_by_field[field_name] = cached
-        return cached
+        if cached is not None:
+            return cached
+
+        # Serialize cache misses: two fields coalesced from the same old table
+        # would otherwise overwrite each other's column replacement.
+        with self._vector_data_lock:
+            cached = self._vector_data_by_field.get(field_name)
+            if cached is None:
+                self.table, vectors, null_mask = _extract_vector_array(
+                    self.table, field_name
+                )
+                cached = (vectors, null_mask)
+                self._vector_data_by_field[field_name] = cached
+            return cached
 
 
 # ---------------------------------------------------------------------------
@@ -328,44 +343,40 @@ class Segment:
 # ---------------------------------------------------------------------------
 
 def _extract_vector_array(
-    arr: pa.ChunkedArray,
-) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Convert a FixedSizeList<float32, dim> column to (N, dim) numpy array.
+    table: pa.Table, field_name: str,
+) -> Tuple[pa.Table, np.ndarray, Optional[np.ndarray]]:
+    """Return the retained table, float32 matrix and optional valid-row mask.
 
-    Returns:
-        (vectors, null_mask) where null_mask is a bool array (True=valid)
-        or None if no nulls. Null vectors are replaced with zero vectors
-        in the numpy array so the shape is always (N, dim).
+    A null vector keeps its row position and is zero-filled only in the matrix.
     """
-    if isinstance(arr, pa.ChunkedArray):
-        if arr.num_chunks == 0:
-            return np.zeros((0, 0), dtype=np.float32), None
-        if arr.num_chunks == 1:
-            arr = arr.chunk(0)
-        else:
-            arr = arr.combine_chunks()
-
-    if not isinstance(arr.type, pa.FixedSizeListType):
+    column = table.column(field_name)
+    if column.num_chunks == 0:
+        return table, np.zeros((0, 0), dtype=np.float32), None
+    if not isinstance(column.type, pa.FixedSizeListType):
         raise ValueError(
-            f"vector column must be FixedSizeList, got {arr.type}"
+            f"vector column must be FixedSizeList, got {column.type}"
         )
 
-    n = len(arr)
-    dim = arr.type.list_size
+    n, dim = len(column), column.type.list_size
     if n == 0:
-        return np.zeros((0, dim), dtype=np.float32), None
+        return table, np.zeros((0, dim), dtype=np.float32), None
 
-    # arr.values is the underlying flat float32 array (length n * dim)
-    flat = arr.values.to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
-    vectors = flat.reshape(n, dim)
+    if column.num_chunks == 1:
+        arr = column.chunk(0)
+    else:
+        # NumPy needs contiguous storage. Keep the combined column instead of
+        # retaining its original chunks alongside the search matrix.
+        arr = column.combine_chunks()
+        index = table.schema.get_field_index(field_name)
+        table = table.set_column(index, table.field(index), arr)
 
-    # Check for Arrow-level nulls (from in-memory Arrow tables, e.g. MemTable)
-    if arr.null_count > 0:
-        null_mask = np.ones(n, dtype=bool)
-        for i in range(n):
-            if not arr[i].is_valid:
-                null_mask[i] = False
-                vectors[i] = 0.0  # zero-fill for numpy consistency
-        return vectors, null_mask
-
-    return vectors, None
+    # .values includes children outside a sliced list array. Keep the slots
+    # of null parents (flatten would drop them) and only copy for zero-fill.
+    values = arr.values.slice(arr.offset * dim, n * dim)
+    flat = values.to_numpy(zero_copy_only=False, writable=arr.null_count > 0)
+    vectors = flat.astype(np.float32, copy=False).reshape(n, dim)
+    null_mask = None
+    if arr.null_count:
+        null_mask = arr.is_valid().to_numpy(zero_copy_only=False)
+        vectors[~null_mask] = 0.0
+    return table, vectors, null_mask
