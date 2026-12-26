@@ -601,7 +601,10 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
             if public_chain_plan is None and l2_func is not None:
                 search_top_k = parsed["top_k"] + search_offset
                 if group_by_field is not None:
-                    search_top_k = max(search_top_k, parsed["top_k"] * group_size * 3)
+                    search_top_k = max(
+                        search_top_k,
+                        (parsed["top_k"] + search_offset) * group_size * 3,
+                    )
                 search_top_k = max(search_top_k, parsed["top_k"] * 10)
                 search_offset = 0
                 search_group_by_field = None
@@ -1240,9 +1243,15 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                 sub_top_k = parsed["top_k"]
                 if gb_field is not None:
                     gb_size = rp.get("group_size") or 1
-                    sub_top_k = max(sub_top_k, rp["limit"] * gb_size * 3)
+                    sub_top_k = max(
+                        sub_top_k,
+                        (rp["limit"] + rp["offset"]) * gb_size * 3,
+                    )
                 if sub_ranker is not None:
-                    sub_top_k = max(sub_top_k, rp["limit"] * 10)
+                    sub_top_k = max(
+                        sub_top_k,
+                        (rp["limit"] + rp["offset"]) * 10,
+                    )
                 results = col.search(
                     query_vectors=parsed["query_vectors"],
                     top_k=sub_top_k,
