@@ -1009,8 +1009,8 @@ class Collection:
         """Sparse search using independent IP or BM25 per-segment indexes.
 
         Architecture (Perf-3):
-        - Each immutable segment gets a cached sparse scorer
-          (built once, reused across searches).
+        - Each segment caches a sparse scorer. BM25 statistics are
+          refreshed when the set of live rows changes.
         - The mutable memtable's index is rebuilt each search (small).
         - Per-source top-k results are merged globally.
 
@@ -1073,19 +1073,7 @@ class Collection:
             if table is None or len(table) == 0:
                 continue
 
-            # Build or reuse cached sparse index for this segment
-            cached_idx = seg.sparse_indexes.get(vector_field)
-            if not sparse_index_matches(cached_idx, metric_type, index_params):
-                sparse_batch = table.column(vector_field).to_pylist()
-                sparse_vecs = [
-                    bytes_to_sparse(r) if isinstance(r, bytes) else (r or {})
-                    for r in sparse_batch
-                ]
-                cached_idx = create_sparse_index(metric_type, index_params)
-                cached_idx.build(sparse_vecs)  # no valid_mask — full segment
-                seg.sparse_indexes[vector_field] = cached_idx
-
-            # Build valid_mask for this segment (dedup + tombstone + filter)
+            # Resolve live rows before computing BM25 corpus statistics.
             pks = seg.pks
             seqs = seg.seqs
             n = len(pks)
@@ -1101,15 +1089,34 @@ class Collection:
                     # Stale version — a newer version exists in another segment or memtable
                     valid_mask[i] = False
 
+            if not valid_mask.any():
+                continue
+
+            # Deleted and superseded rows change BM25 statistics. A query's
+            # scalar filter only restricts hits and must not change the corpus.
+            cached_idx = seg.sparse_indexes.get(vector_field)
+            if not sparse_index_matches(cached_idx, metric_type, index_params) or (
+                metric_type == "BM25" and not cached_idx.matches_live_rows(valid_mask)
+            ):
+                sparse_batch = table.column(vector_field).to_pylist()
+                sparse_vecs = [
+                    bytes_to_sparse(r) if isinstance(r, bytes) else (r or {})
+                    for r in sparse_batch
+                ]
+                cached_idx = create_sparse_index(metric_type, index_params)
+                cached_idx.build(
+                    sparse_vecs, valid_mask=valid_mask if metric_type == "BM25" else None,
+                )
+                seg.sparse_indexes[vector_field] = cached_idx
+
             # Apply scalar filter
             if compiled_filter is not None:
                 from milvus_lite.search.indexed_filter import evaluate_segment_filter
                 valid_mask = valid_mask & evaluate_segment_filter(
                     seg, compiled_filter, indexed_filter_plan,
                 )
-
-            if not valid_mask.any():
-                continue
+                if not valid_mask.any():
+                    continue
 
             # Search this segment's cached index
             local_ids, dists = _search_prepared_sparse_index(
@@ -1152,8 +1159,10 @@ class Collection:
                             mt_valid[i] = False
 
             mt_idx = create_sparse_index(metric_type, index_params)
-            mt_idx.build(mt_sparse, valid_mask=mt_valid)
-            local_ids, dists = _search_prepared_sparse_index(mt_idx, query_sparse, top_k)
+            mt_idx.build(mt_sparse)
+            local_ids, dists = _search_prepared_sparse_index(
+                mt_idx, query_sparse, top_k, valid_mask=mt_valid,
+            )
             for qi in range(nq):
                 for j in range(top_k):
                     lid = int(local_ids[qi, j])
@@ -2471,7 +2480,7 @@ def _apply_range_filter(
 
     Milvus range search semantics:
         L2: range_filter <= distance < radius
-        IP/COSINE: radius < score <= range_filter
+        IP/COSINE/BM25: radius < score <= range_filter
 
     Either bound can be None (no bound on that side).
     After filtering, truncates to *limit* hits per query.
@@ -2482,7 +2491,7 @@ def _apply_range_filter(
         filtered = []
         for hit in query_hits:
             d = _internal_distance_to_milvus_distance(hit["distance"], metric)
-            if metric in {"IP", "COSINE"}:
+            if metric in {"IP", "COSINE", "BM25"}:
                 if radius is not None and not (d > radius):
                     continue
                 if range_filter is not None and not (d <= range_filter):
@@ -2515,7 +2524,7 @@ def _internal_distance_to_milvus_distance(distance: float, metric_type: str) -> 
     """Map the engine's smaller-is-better distance to Milvus public semantics."""
     if metric_type == "COSINE":
         return 1.0 - distance
-    if metric_type == "IP":
+    if metric_type in {"IP", "BM25"}:
         return -distance
     if metric_type == "L2":
         return distance * distance
