@@ -70,10 +70,20 @@ def l2_distance(query: np.ndarray, candidates: np.ndarray) -> np.ndarray:
     if query.ndim == 1:
         diff = candidates - query
         return np.linalg.norm(diff, axis=1)
-    else:
-        # (nq, 1, dim) - (1, n, dim) → (nq, n, dim) → (nq, n)
-        diff = query[:, None, :] - candidates[None, :, :]
-        return np.linalg.norm(diff, axis=2)
+
+    # Each query adds a candidate-sized slice to the 3-D difference array.
+    # Target 4 MiB per block, or one query when the candidates alone exceed it.
+    block_size = max(1, (4 * 1024 * 1024) // candidates.nbytes)
+    if len(query) <= block_size:
+        return np.linalg.norm(query[:, None, :] - candidates, axis=2)
+
+    distances = np.empty((len(query), len(candidates)), dtype=np.float32)
+    for start in range(0, len(query), block_size):
+        block = query[start:start + block_size]
+        distances[start:start + block_size] = np.linalg.norm(
+            block[:, None, :] - candidates, axis=2
+        )
+    return distances
 
 
 # ---------------------------------------------------------------------------
