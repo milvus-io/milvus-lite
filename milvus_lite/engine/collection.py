@@ -84,7 +84,7 @@ from milvus_lite.schema.validation import (
 )
 from milvus_lite.storage.paths import normalize_rel_path, persisted_rel_path
 from milvus_lite.schema.timestamptz import validate_timezone_name
-from milvus_lite.search.assembler import assemble_candidates
+from milvus_lite.search.assembler import assemble_candidates, segment_pk_page
 from milvus_lite.search.executor import execute_search
 from milvus_lite.search.executor_indexed import execute_search_with_index
 from milvus_lite.storage.manifest import Manifest
@@ -1309,6 +1309,26 @@ class Collection:
 
         seg_snap, delta_snap, mt = self._read_snapshot()
 
+        from milvus_lite.search.assembler import materialize_record
+
+        # Only immutable segments can reuse their PK ordering between
+        # requests. Pending writes (including deletes) need the full mask.
+        if (
+            order_by_pk and limit is not None and limit > 0
+            and offset >= 0 and mt.size() == 0
+        ):
+            page = segment_pk_page(
+                seg_snap, delta_snap, self._pk_name, compiled_filter,
+                partition_names, offset, limit,
+            )
+            if page is not None:
+                return [
+                    project_record(
+                        materialize_record(src), self._schema, projection_plan,
+                    )
+                    for src in page
+                ]
+
         all_pks, all_seqs, _all_vectors, all_rec_sources, filter_mask = assemble_candidates(
             segments=seg_snap,
             memtable=mt,
@@ -1323,7 +1343,6 @@ class Collection:
 
         # Combine bitmap (dedup + tombstone) with filter_mask via build_valid_mask.
         from milvus_lite.search.bitmap import build_valid_mask
-        from milvus_lite.search.assembler import materialize_record
         # Use the DeltaIndex captured with seg_snap above; bg GC may
         # mutate the live DeltaIndex after candidate assembly starts.
         mask = build_valid_mask(
