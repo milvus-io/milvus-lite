@@ -125,6 +125,10 @@ def _build_server(db: MilvusLite, max_workers: int) -> grpc.Server:
         options=[
             ("grpc.max_receive_message_length", _MAX_MESSAGE_SIZE),
             ("grpc.max_send_message_length", _MAX_MESSAGE_SIZE),
+            # Match Milvus Proxy's 5s minimum so PyMilvus can ping idle
+            # connections every 10s without triggering a GOAWAY.
+            ("grpc.keepalive_permit_without_calls", 1),
+            ("grpc.http2.min_ping_interval_without_data_ms", 5_000),
         ],
     )
     servicer = MilvusServicer(db)

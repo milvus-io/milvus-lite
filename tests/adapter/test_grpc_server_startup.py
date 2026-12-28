@@ -12,6 +12,8 @@ their own files. Phase 10.1 only proves:
     4. Any other RPC raises UNIMPLEMENTED — never silent fail.
 """
 
+from unittest.mock import patch
+
 import grpc
 import pytest
 
@@ -26,6 +28,21 @@ def test_server_starts_and_binds_port(grpc_server):
     port, db = grpc_server
     assert port > 0
     assert db is not None
+
+
+def test_server_permits_pymilvus_idle_pings(tmp_path):
+    """Check the server policy without waiting for several 10s keepalives."""
+    from milvus_lite.adapter.grpc.server import start_server_in_thread
+
+    with patch.object(grpc, "server", wraps=grpc.server) as create_server:
+        server, db, _ = start_server_in_thread(str(tmp_path))
+    try:
+        options = dict(create_server.call_args.kwargs["options"])
+        assert options["grpc.keepalive_permit_without_calls"] == 1
+        assert options["grpc.http2.min_ping_interval_without_data_ms"] == 5_000
+    finally:
+        server.stop(grace=0).wait()
+        db.close()
 
 
 def test_server_data_dir_lock_held(tmp_path):
