@@ -8,6 +8,8 @@ implementation — and gives us confidence that future F2b/F3 work
 that introduces python_backend dispatch will preserve semantics.
 """
 
+import json
+
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -702,3 +704,25 @@ def test_exists_dynamic_field_via_meta(meta_table, schema_dynamic):
     assert evaluate(compiled, meta_table).to_pylist() == [
         True, True, True, False, False,
     ]
+
+
+@pytest.mark.parametrize("filename", ["café.pdf", "中文.pdf", "🚀.pdf"])
+@pytest.mark.parametrize("field", ['metadata["source"]', "source"])
+def test_json_encoded_unicode_string_filter(filename, field):
+    from milvus_lite.search.filter.eval import evaluate
+
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="metadata", dtype=DataType.JSON),
+        FieldSchema(name="source", dtype=DataType.VARCHAR),
+    ])
+    filenames = ["café.pdf", "中文.pdf", "🚀.pdf", "other.pdf"]
+    table = pa.table({
+        "source": filenames,
+        "metadata": [json.dumps({"source": value}) for value in filenames],
+    })
+    compiled = compile_str(f"{field} == {json.dumps(filename)}", schema)
+    expected = [value == filename for value in filenames]
+    assert evaluate(compiled, table).to_pylist() == expected
+    assert evaluate_python(force_python(compiled), table).to_pylist() == expected
