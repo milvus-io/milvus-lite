@@ -7,6 +7,7 @@ from typing import Any, Iterable, Optional, Tuple
 
 import numpy as np
 
+from milvus_lite.schema.types import DataType
 from milvus_lite.search.filter.ast import (
     And,
     BoolLit,
@@ -24,7 +25,7 @@ from milvus_lite.search.filter.ast import (
     TextMatchOp,
     TimestampLit,
 )
-from milvus_lite.search.filter.semantic import SEM_INT, CompiledExpr
+from milvus_lite.search.filter.semantic import SEM_FLOAT, SEM_INT, CompiledExpr
 
 
 @dataclass(frozen=True)
@@ -126,15 +127,25 @@ def _safe_for_partial(plan: IndexedFilterPlan, compiled: CompiledExpr) -> bool:
     if not isinstance(plan, PredicatePlan):
         return False
     predicate = plan.predicate
+    if predicate.op in ("is null", "is not null"):
+        return True
     info = compiled.fields[predicate.field_name]
     # The index complements IN (including nulls), whereas Python propagates NULL.
     if predicate.op == "not in" and info.nullable and compiled.backend != "arrow":
         return False
-    # Integer indexes normalize lookup keys with int(), losing fractional bounds.
     if info.sem_type == SEM_INT:
-        return not isinstance(predicate.value, float) and not any(
-            isinstance(value, float) for value in predicate.values
-        )
+        # The index casts keys to int and searches a signed int64 array.
+        values = predicate.values if predicate.op in ("in", "not in") else (predicate.value,)
+        return all(isinstance(v, int) and -(2**63) <= v < 2**63 for v in values)
+    if info.sem_type == SEM_FLOAT:
+        # NaNs make range searches unreliable. Arrow IN also differs from
+        # index keys on float32 rounding and signed zero.
+        if predicate.op not in ("==", "!="):
+            return False
+        if isinstance(predicate.value, int):
+            # Only push integer literals within the field's exact integer range.
+            bits = 24 if info.dtype == DataType.FLOAT else 53
+            return abs(predicate.value) <= 2**bits
     return True
 
 
@@ -156,6 +167,10 @@ def plan_indexed_filter(
     full = _plan(compiled.ast, indexed_fields)
     if full is not None or not isinstance(compiled.ast, And):
         return full
+    # Arrow validates integer-to-float casts across the original batch.
+    # Taking only candidates could hide an out-of-range value.
+    if compiled.backend == "arrow" and compiled.has_numeric_promotion:
+        return None
 
     def conjuncts(node):
         if isinstance(node, And):

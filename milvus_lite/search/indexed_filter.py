@@ -27,21 +27,25 @@ def evaluate_segment_filter(
         return plan.evaluate(seg.scalar_indexes).astype(bool, copy=False)
 
     mask = plan.indexed_plan.evaluate(seg.scalar_indexes)
-    if not mask.any():
+    count = np.count_nonzero(mask)
+    if not count:
         return mask
 
-    residual = plan.residual
-    needed = residual.referenced_columns
+    # Hybrid inference needs the full batch. Keep the original AND so a
+    # Python fallback can short-circuit before evaluating excluded rows.
+    expr = compiled_filter if plan.requires_full_batch else plan.residual
+    needed = expr.referenced_columns
     table = seg.table.select([name for name in seg.table.column_names if name in needed])
-    if mask.all():
-        return evaluate_mask(residual, table)
-    if plan.requires_full_batch:
-        return mask & evaluate_mask(residual, table)
+    if plan.requires_full_batch or count == mask.size:
+        return evaluate_mask(expr, table)
+    # For dense matches, a vectorized Arrow scan avoids copying most rows.
+    if expr.backend == "arrow" and count > mask.size // 2:
+        return mask & evaluate_mask(expr, table)
 
     candidates = np.flatnonzero(mask)
     # A constant residual needs only the row count. Arrow cannot take rows
     # from a table with no columns.
     subset = table.take(candidates) if table.num_columns else table.slice(0, len(candidates))
     result = np.zeros_like(mask)
-    result[candidates] = evaluate_mask(residual, subset)
+    result[candidates] = evaluate_mask(expr, subset)
     return result

@@ -609,7 +609,7 @@ def test_recovery_cleans_orphan_idx_and_sidx_independently(tmp_path):
 @pytest.mark.parametrize('residual,columns,rows', [
     ('metadata["file_id"] == "a"', ['metadata'], 2),
     ('tag == "a"', ['$meta'], 2),
-    ('tag in ["a"]', ['$meta'], 4),  # Hybrid type inference needs the full column.
+    ('tag in ["a"]', ['age', '$meta'], 4),  # Keep the original AND for hybrid fallback.
     ('category like "t%"', ['category'], 2),
     ('metadata["file_id"] is null', ['metadata'], 2),
 ])
@@ -649,6 +649,12 @@ def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, row
         collection.close()
 
 
+def _query_and_search_ids(collection, expr):
+    rows = collection.query(expr, output_fields=["id"])
+    hits = collection.search([[0, 1]], top_k=4, metric_type="L2", expr=expr)
+    return _ids(rows), _ids(hits[0])
+
+
 @pytest.mark.parametrize("expr", [
     "age < 1.5 and metadata['ok'] == true",
     "age == 1.5 and metadata['ok'] == true",
@@ -660,6 +666,8 @@ def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, row
     "tenant == 'a' and tag in ['5']",
     "tenant == 'a' and tag not in [5]",
     "tenant == 'a' and number in ['5']",
+    "tenant == 'a' and array_tag in ['ok']",
+    "tenant == 'a' and object_tag not in ['skip']",
 ])
 def test_partial_filter_query_and_search_match_scan(tmp_path, expr):
     schema = CollectionSchema(fields=[
@@ -670,27 +678,54 @@ def test_partial_filter_query_and_search_match_scan(tmp_path, expr):
         FieldSchema(name="metadata", dtype=DataType.JSON),
     ], enable_dynamic_field=True)
     collection = Collection("partial", str(tmp_path), schema)
-
-    def results():
-        rows = collection.query(expr, output_fields=["id"])
-        hits = collection.search([[0, 1]], top_k=4, metric_type="L2", expr=expr)
-        return _ids(rows), _ids(hits[0])
-
     try:
-        # The tenant index hides the string tag from the candidate rows.
+        # Tenant b affects type inference, but its list/dict must never reach Python IN.
         collection.insert([
             {"id": i, "vec": [i, 1], "age": i, "tenant": tenant,
-             "metadata": {"ok": True}, "tag": tag, "number": 5}
+             "metadata": {"ok": True}, "tag": tag, "number": 5,
+             "array_tag": ["skip"] if tenant == "b" else "ok",
+             "object_tag": {"key": "skip"} if tenant == "b" else "ok"}
             for i, (tenant, tag) in enumerate(
                 [("a", 5), ("b", "x"), ("a", None), (None, 0)], start=1
             )
         ])
         collection.flush()
-        expected = results()
+        expected = _query_and_search_ids(collection, expr)
         for field in ("age", "tenant"):
             collection.create_index(field, {"index_type": "INVERTED"})
         collection.load()
-        assert results() == expected
+        assert _query_and_search_ids(collection, expr) == expected
+    finally:
+        collection.close()
+
+
+@pytest.mark.parametrize("dtype,values,expr", [
+    (DataType.FLOAT, [0.1, 0.2], "score in [0.1] and id > 0"),
+    (DataType.FLOAT, [0.1, 0.2], "score not in [0.1] and id > 0"),
+    (DataType.DOUBLE, [-0.0, 0.0], "score in [0.0] and id > 0"),
+    (DataType.FLOAT, [1.0, float("nan"), 2.0], "score > 1.5 and metadata['ok'] == true"),
+    (DataType.DOUBLE, [1.0, float("nan"), 2.0], "score < 2.5 and metadata['ok'] == true"),
+    (DataType.DOUBLE, [float(2**53)], f"score == {2**53 + 1} and metadata['ok'] == true"),
+    (DataType.INT64, [2**63 - 1], f"score < {2**63} and metadata['ok'] == true"),
+])
+def test_partial_numeric_filter_matches_scan(tmp_path, dtype, values, expr):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="score", dtype=dtype),
+        FieldSchema(name="metadata", dtype=DataType.JSON),
+    ])
+    collection = Collection("partial_numeric", str(tmp_path), schema)
+    try:
+        collection.insert([
+            {"id": i, "vec": [i, 1], "score": score, "metadata": {"ok": True}}
+            for i, score in enumerate(values, start=1)
+        ])
+        collection.flush()
+        expected = _query_and_search_ids(collection, expr)
+        collection.create_index("score", {"index_type": "INVERTED"})
+        collection.load()
+        assert _query_and_search_ids(collection, expr) == expected
     finally:
         collection.close()
 

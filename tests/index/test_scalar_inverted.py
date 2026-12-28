@@ -129,18 +129,43 @@ def test_partial_planner_keeps_unsafe_comparisons_in_residual():
     schema = CollectionSchema(fields=[
         FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
         FieldSchema(name="age", dtype=DataType.INT64, nullable=True),
+        FieldSchema(name="score", dtype=DataType.FLOAT),
         FieldSchema(name="metadata", dtype=DataType.JSON),
     ])
     compiled = compile_filter(
-        "id == 1 and age < 1.5 and age not in [2] and metadata['ok'] == true", schema,
+        "id == 1 and age < 1.5 and age not in [2] and (score > 0 or score == 1) "
+        "and metadata['ok'] == true", schema,
     )
-    plan = plan_indexed_filter(compiled, {"id", "age"})
+    plan = plan_indexed_filter(compiled, {"id", "age", "score"})
     assert isinstance(plan, PartialIndexedFilterPlan)
     assert plan.required_fields == {"id"}
-    assert plan.residual.referenced_columns == {"age", "metadata"}
+    assert plan.residual.referenced_columns == {"age", "score", "metadata"}
 
 
-def test_partial_filter_all_candidates_reuses_projected_columns(monkeypatch):
+@pytest.mark.parametrize("condition", ["age < 1.5", "age in [1.5]"])
+def test_partial_filter_preserves_arrow_integer_cast_checks(condition):
+    from types import SimpleNamespace
+
+    from milvus_lite.search.filter import evaluate_mask
+    from milvus_lite.search.indexed_filter import evaluate_segment_filter
+
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="age", dtype=DataType.INT64),
+    ])
+    table = pa.table({"id": [1, 2], "age": [1, 2**63 - 1]})
+    index = ScalarInvertedIndex.build(table, "id", DataType.INT64)
+    seg = SimpleNamespace(table=table, scalar_indexes={"id": index})
+    compiled = compile_filter(f"id == 1 and {condition}", schema)
+    plan = plan_indexed_filter(compiled, {"id"})
+    with pytest.raises(pa.ArrowInvalid):
+        evaluate_mask(compiled, table)
+    with pytest.raises(pa.ArrowInvalid):
+        evaluate_segment_filter(seg, compiled, plan)
+
+
+@pytest.mark.parametrize("age", [0, 18])
+def test_partial_filter_dense_candidates_reuse_projected_columns(monkeypatch, age):
     from types import SimpleNamespace
 
     import milvus_lite.search.filter as filters
@@ -154,7 +179,7 @@ def test_partial_filter_all_candidates_reuses_projected_columns(monkeypatch):
     table = _table().slice(0, 4)
     index = ScalarInvertedIndex.build(table, "age", DataType.INT64)
     seg = SimpleNamespace(table=table, scalar_indexes={"age": index})
-    compiled = compile_filter("age > 0 and category like 't%'", schema)
+    compiled = compile_filter(f"age > {age} and category like 't%'", schema)
     plan = plan_indexed_filter(compiled, {"age"})
     original = filters.evaluate_mask
 
@@ -166,7 +191,7 @@ def test_partial_filter_all_candidates_reuses_projected_columns(monkeypatch):
 
     monkeypatch.setattr(filters, "evaluate_mask", check_projection)
     mask = evaluate_segment_filter(seg, compiled, plan)
-    assert mask.tolist() == [True, False, True, False]
+    assert mask.tolist() == [age == 0, False, True, False]
 
 
 def test_python_projects_before_materialization():
