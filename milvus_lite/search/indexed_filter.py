@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional, Union
 
 import numpy as np
-import pyarrow as pa
 
 if TYPE_CHECKING:
     from milvus_lite.index.scalar import IndexedFilterPlan, PartialIndexedFilterPlan
@@ -18,30 +17,31 @@ def evaluate_segment_filter(
     compiled_filter: "CompiledExpr",
     indexed_filter_plan: Optional[Union["IndexedFilterPlan", "PartialIndexedFilterPlan"]],
 ) -> np.ndarray:
-    from dataclasses import replace
     from milvus_lite.index.scalar import PartialIndexedFilterPlan
     from milvus_lite.search.filter import evaluate_mask
-    from milvus_lite.search.filter.eval.python_backend import collect_referenced_columns
 
-    if indexed_filter_plan is not None:
-        if indexed_filter_plan.required_fields <= seg.scalar_indexes.keys():
-            if isinstance(indexed_filter_plan, PartialIndexedFilterPlan):
-                candidates = np.flatnonzero(indexed_filter_plan.indexed_plan.evaluate(seg.scalar_indexes))
-                result = np.zeros(seg.table.num_rows, dtype=bool)
-                if not len(candidates):
-                    return result
-                residual = replace(compiled_filter, ast=indexed_filter_plan.residual,
-                                   backend=indexed_filter_plan.residual_backend)
-                needed = collect_referenced_columns(residual.ast)
-                selected = [n for n in seg.table.column_names if n in needed]
-                if selected:
-                    residual_table = seg.table.select(selected).take(candidates)
-                else:
-                    residual_table = pa.table({"_row": pa.nulls(len(candidates), type=pa.bool_())})
-                result[candidates] = evaluate_mask(residual, residual_table)
-                return result
-            return indexed_filter_plan.evaluate(seg.scalar_indexes).astype(bool, copy=False)
+    plan = indexed_filter_plan
+    if plan is None or not plan.required_fields <= seg.scalar_indexes.keys():
+        return evaluate_mask(compiled_filter, seg.table)
+    if not isinstance(plan, PartialIndexedFilterPlan):
+        return plan.evaluate(seg.scalar_indexes).astype(bool, copy=False)
 
-    return evaluate_mask(compiled_filter, seg.table)
+    mask = plan.indexed_plan.evaluate(seg.scalar_indexes)
+    if not mask.any():
+        return mask
 
+    residual = plan.residual
+    needed = residual.referenced_columns
+    table = seg.table.select([name for name in seg.table.column_names if name in needed])
+    if mask.all():
+        return evaluate_mask(residual, table)
+    if plan.requires_full_batch:
+        return mask & evaluate_mask(residual, table)
 
+    candidates = np.flatnonzero(mask)
+    # A constant residual needs only the row count. Arrow cannot take rows
+    # from a table with no columns.
+    subset = table.take(candidates) if table.num_columns else table.slice(0, len(candidates))
+    result = np.zeros_like(mask)
+    result[candidates] = evaluate_mask(residual, subset)
+    return result

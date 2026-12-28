@@ -13,7 +13,8 @@ UDFs that arrow_backend can't handle.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from functools import cached_property
 from typing import Dict, List, Optional, Union
 
 from milvus_lite.schema.types import CollectionSchema, DataType, FieldSchema
@@ -146,6 +147,28 @@ class CompiledExpr:
     fields: Dict[str, FieldInfo]
     backend: str   # "arrow" | "python"
     source: str    # original expression string (for error messages)
+
+    @cached_property
+    def referenced_columns(self) -> frozenset[str]:
+        """Physical columns for this AST, shared by projection and evaluation."""
+        names = set()
+
+        def visit(node):
+            if isinstance(node, FieldRef):
+                names.add(node.name)
+            elif isinstance(node, MetaAccess):
+                names.add("$meta")
+            elif isinstance(node, ListLit):
+                return  # IN lists contain only literals.
+            elif isinstance(node, tuple):
+                for child in node:
+                    visit(child)
+            elif is_dataclass(node):
+                for field in fields(node):
+                    visit(getattr(node, field.name))
+
+        visit(self.ast)
+        return frozenset(names)
 
 
 # ---------------------------------------------------------------------------

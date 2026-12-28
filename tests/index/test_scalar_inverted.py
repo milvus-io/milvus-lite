@@ -117,14 +117,59 @@ def test_partial_planner(expr, kind):
         assert plan is None
     elif kind == 'partial':
         assert isinstance(plan, PartialIndexedFilterPlan)
-        assert plan.residual_backend == 'arrow'
+        assert plan.residual.backend == 'arrow'
+        assert plan.residual.referenced_columns == {'category'}
     else:
         assert plan is not None and not isinstance(plan, PartialIndexedFilterPlan)
 
 
-def test_python_projects_before_materialization():
+def test_partial_planner_keeps_unsafe_comparisons_in_residual():
+    from milvus_lite.index.scalar import PartialIndexedFilterPlan
+
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="age", dtype=DataType.INT64, nullable=True),
+        FieldSchema(name="metadata", dtype=DataType.JSON),
+    ])
+    compiled = compile_filter(
+        "id == 1 and age < 1.5 and age not in [2] and metadata['ok'] == true", schema,
+    )
+    plan = plan_indexed_filter(compiled, {"id", "age"})
+    assert isinstance(plan, PartialIndexedFilterPlan)
+    assert plan.required_fields == {"id"}
+    assert plan.residual.referenced_columns == {"age", "metadata"}
+
+
+def test_partial_filter_all_candidates_reuses_projected_columns(monkeypatch):
     from types import SimpleNamespace
-    from milvus_lite.search.filter.ast import FieldRef, IsNullOp, BoolLit
+
+    import milvus_lite.search.filter as filters
+    from milvus_lite.search.indexed_filter import evaluate_segment_filter
+
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="age", dtype=DataType.INT64),
+        FieldSchema(name="category", dtype=DataType.VARCHAR, max_length=64, nullable=True),
+    ])
+    table = _table().slice(0, 4)
+    index = ScalarInvertedIndex.build(table, "age", DataType.INT64)
+    seg = SimpleNamespace(table=table, scalar_indexes={"age": index})
+    compiled = compile_filter("age > 0 and category like 't%'", schema)
+    plan = plan_indexed_filter(compiled, {"age"})
+    original = filters.evaluate_mask
+
+    def check_projection(residual, projected):
+        assert projected.column_names == ["category"]
+        assert (projected["category"].chunk(0).buffers()[-1].address
+                == table["category"].chunk(0).buffers()[-1].address)
+        return original(residual, projected)
+
+    monkeypatch.setattr(filters, "evaluate_mask", check_projection)
+    mask = evaluate_segment_filter(seg, compiled, plan)
+    assert mask.tolist() == [True, False, True, False]
+
+
+def test_python_projects_before_materialization():
     from milvus_lite.search.filter.eval.python_backend import evaluate_python
 
     class TableSpy:
@@ -139,9 +184,12 @@ def test_python_projects_before_materialization():
             pytest.fail('unprojected table materialized')
 
     table = TableSpy()
-    compiled = SimpleNamespace(ast=IsNullOp(FieldRef('age', 0), False, 0))
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="age", dtype=DataType.INT64, is_primary=True),
+    ])
+    compiled = compile_filter("age is null", schema)
     assert evaluate_python(compiled, table).to_pylist() == [True, False]
-    compiled.ast = BoolLit(True, 0)
+    compiled = compile_filter("true", schema)
     assert evaluate_python(compiled, table).to_pylist() == [True, True]
     table.num_rows = 0
     assert evaluate_python(compiled, table).to_pylist() == []

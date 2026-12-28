@@ -606,14 +606,15 @@ def test_recovery_cleans_orphan_idx_and_sidx_independently(tmp_path):
         reopened.close()
 
 
-@pytest.mark.parametrize('residual,columns', [
-    ('metadata["file_id"] == "a"', ['metadata']),
-    ('tag == "a"', ['$meta']),
-    ('category like "t%"', ['category']),
-    ('metadata["file_id"] is null', ['metadata']),
+@pytest.mark.parametrize('residual,columns,rows', [
+    ('metadata["file_id"] == "a"', ['metadata'], 2),
+    ('tag == "a"', ['$meta'], 2),
+    ('tag in ["a"]', ['$meta'], 4),  # Hybrid type inference needs the full column.
+    ('category like "t%"', ['category'], 2),
+    ('metadata["file_id"] is null', ['metadata'], 2),
 ])
 @pytest.mark.parametrize('age', [20, 100])
-def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, age):
+def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, rows, age):
     import milvus_lite.search.filter as filters
     schema = CollectionSchema(fields=[
         FieldSchema(name='vec', dtype=DataType.FLOAT_VECTOR, dim=4),
@@ -643,7 +644,53 @@ def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, age
 
         monkeypatch.setattr(filters, 'evaluate_mask', spy)
         assert collection.query(expr, output_fields=['id']) == expected
-        assert calls == ([(2, columns)] if age == 20 else [])
+        assert calls == ([(rows, columns)] if age == 20 else [])
+    finally:
+        collection.close()
+
+
+@pytest.mark.parametrize("expr", [
+    "age < 1.5 and metadata['ok'] == true",
+    "age == 1.5 and metadata['ok'] == true",
+    "age in [1.5, 2.0] and metadata['ok'] == true",
+    "tenant == 'a' and (1.5 > age or age == 3) and metadata['ok'] == true",
+    "tenant not in ['b'] and metadata['ok'] == true",
+    "(tenant not in ['b'] or age == 2) and metadata['ok'] == true",
+    "tenant not in ['b'] and id > 0",
+    "tenant == 'a' and tag in ['5']",
+    "tenant == 'a' and tag not in [5]",
+    "tenant == 'a' and number in ['5']",
+])
+def test_partial_filter_query_and_search_match_scan(tmp_path, expr):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="age", dtype=DataType.INT64),
+        FieldSchema(name="tenant", dtype=DataType.VARCHAR, max_length=16, nullable=True),
+        FieldSchema(name="metadata", dtype=DataType.JSON),
+    ], enable_dynamic_field=True)
+    collection = Collection("partial", str(tmp_path), schema)
+
+    def results():
+        rows = collection.query(expr, output_fields=["id"])
+        hits = collection.search([[0, 1]], top_k=4, metric_type="L2", expr=expr)
+        return _ids(rows), _ids(hits[0])
+
+    try:
+        # The tenant index hides the string tag from the candidate rows.
+        collection.insert([
+            {"id": i, "vec": [i, 1], "age": i, "tenant": tenant,
+             "metadata": {"ok": True}, "tag": tag, "number": 5}
+            for i, (tenant, tag) in enumerate(
+                [("a", 5), ("b", "x"), ("a", None), (None, 0)], start=1
+            )
+        ])
+        collection.flush()
+        expected = results()
+        for field in ("age", "tenant"):
+            collection.create_index(field, {"index_type": "INVERTED"})
+        collection.load()
+        assert results() == expected
     finally:
         collection.close()
 

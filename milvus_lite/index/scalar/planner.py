@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Optional, Tuple
 
 import numpy as np
@@ -11,16 +11,20 @@ from milvus_lite.search.filter.ast import (
     And,
     BoolLit,
     CmpOp,
+    Expr,
     FieldRef,
     FloatLit,
     InOp,
     IntLit,
     IsNullOp,
     ListLit,
+    MetaAccess,
     Or,
     StringLit,
+    TextMatchOp,
     TimestampLit,
 )
+from milvus_lite.search.filter.semantic import SEM_INT, CompiledExpr
 
 
 @dataclass(frozen=True)
@@ -107,33 +111,47 @@ _REVERSE_OP = {
 @dataclass(frozen=True)
 class PartialIndexedFilterPlan:
     indexed_plan: IndexedFilterPlan
-    residual: Any
-    residual_backend: str
+    residual: CompiledExpr
+    requires_full_batch: bool
 
     @property
     def required_fields(self) -> frozenset[str]:
         return self.indexed_plan.required_fields
 
 
-def _residual_backend(node):
-    from dataclasses import fields, is_dataclass
-    from milvus_lite.search.filter.ast import (
-        GeometryOp, GeometryIsValidOp, GeometryDWithinOp, PathAccess,
-        TextMatchOp, ArrayContainsOp, ArrayLengthOp, MetaAccess,
-    )
-    if isinstance(node, (GeometryOp, GeometryIsValidOp, GeometryDWithinOp,
-                         PathAccess, TextMatchOp, ArrayContainsOp, ArrayLengthOp)):
-        return "python"
-    if isinstance(node, MetaAccess):
-        return "hybrid"
-    children = node if isinstance(node, tuple) else (
-        tuple(getattr(node, f.name) for f in fields(node)) if is_dataclass(node) else ()
-    )
-    backends = {_residual_backend(child) for child in children}
-    return "python" if "python" in backends else "hybrid" if "hybrid" in backends else "arrow"
+def _safe_for_partial(plan: IndexedFilterPlan, compiled: CompiledExpr) -> bool:
+    """Only remove predicates that agree with the original scan backend."""
+    if isinstance(plan, (AndPlan, OrPlan)):
+        return all(_safe_for_partial(child, compiled) for child in plan.operands)
+    if not isinstance(plan, PredicatePlan):
+        return False
+    predicate = plan.predicate
+    info = compiled.fields[predicate.field_name]
+    # The index complements IN (including nulls), whereas Python propagates NULL.
+    if predicate.op == "not in" and info.nullable and compiled.backend != "arrow":
+        return False
+    # Integer indexes normalize lookup keys with int(), losing fractional bounds.
+    if info.sem_type == SEM_INT:
+        return not isinstance(predicate.value, float) and not any(
+            isinstance(value, float) for value in predicate.values
+        )
+    return True
 
 
-def plan_indexed_filter(compiled, indexed_fields: Iterable[str]):
+def _can_subset_hybrid(node: Expr) -> bool:
+    # Hybrid infers dynamic types over the entire segment. Narrowing the batch
+    # can change Arrow coercion or prevent the mixed-type fallback to Python.
+    if isinstance(node, (IsNullOp, TextMatchOp)):
+        return True
+    return isinstance(node, CmpOp) and (
+        (isinstance(node.left, MetaAccess) and isinstance(node.right, StringLit))
+        or (isinstance(node.right, MetaAccess) and isinstance(node.left, StringLit))
+    )
+
+
+def plan_indexed_filter(
+    compiled: CompiledExpr, indexed_fields: Iterable[str],
+) -> IndexedFilterPlan | PartialIndexedFilterPlan | None:
     indexed_fields = set(indexed_fields)
     full = _plan(compiled.ast, indexed_fields)
     if full is not None or not isinstance(compiled.ast, And):
@@ -149,16 +167,21 @@ def plan_indexed_filter(compiled, indexed_fields: Iterable[str]):
     indexed, residual = [], []
     for node in conjuncts(compiled.ast):
         plan = _plan(node, indexed_fields)
-        if plan is None:
+        if plan is None or not _safe_for_partial(plan, compiled):
             residual.append(node)
         else:
             indexed.append(plan)
     if not indexed:
         return None
     rest = residual[0] if len(residual) == 1 else And(tuple(residual), compiled.ast.pos)
+    # Indexed predicates use only schema fields, so the residual keeps the
+    # original backend and can be shared by every segment.
     return PartialIndexedFilterPlan(
         indexed[0] if len(indexed) == 1 else AndPlan(tuple(indexed)),
-        rest, _residual_backend(rest),
+        replace(compiled, ast=rest),
+        requires_full_batch=compiled.backend == "hybrid" and not all(
+            _can_subset_hybrid(node) for node in residual
+        ),
     )
 
 
