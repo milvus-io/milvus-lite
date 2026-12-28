@@ -75,7 +75,12 @@ def milvus_client(grpc_server):
     """
     from pymilvus import MilvusClient
     port, _db = grpc_server
-    client = MilvusClient(uri=f"http://127.0.0.1:{port}")
+    # PyMilvus pools the channel even after close(). An xdist worker can run
+    # other modules long enough for idle pings to trigger a server GOAWAY.
+    client = MilvusClient(
+        uri=f"http://127.0.0.1:{port}",
+        grpc_options={"grpc.keepalive_permit_without_calls": False},
+    )
     try:
         yield client
     finally:

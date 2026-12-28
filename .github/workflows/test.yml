@@ -51,8 +51,8 @@ jobs:
           # Avoid multiplying native thread pools across pytest workers.
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
-        # Overlap PyMilvus index polling waits while keeping module fixtures together.
+        # Limit concurrent filesystem operations on Windows during collection teardown.
         run: >-
-          pytest -n 8 --dist=loadfile -x -q --tb=short
+          pytest -n ${{ runner.os == 'Windows' && 4 || 8 }} --dist=loadfile -x -q --tb=short
           -m "not slow and not soak" --ignore=tests/benchmark
           --durations=20 -o faulthandler_timeout=60
