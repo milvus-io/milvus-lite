@@ -2,15 +2,13 @@
 
 Per architectural invariant §6, flush blocks the writer until done.
 
-Pre-condition: the caller has already done Step 1 — frozen the active
-MemTable + WAL pair, and replaced them with fresh ones on the
-Collection. ``execute_flush`` receives the frozen pair and walks
-Steps 2-7.
+Pre-condition: the caller holds the maintenance lock and has frozen
+the active MemTable + WAL pair until the manifest commits.
 
 Step 2: frozen_memtable.flush() → {partition → (data_table, delta_table)}
 Step 3: write data + delta Parquet files into per-partition dirs
-Step 4: fold delta tables into delta_index (in-memory commit)
-Step 5: atomic Manifest update (new files + current_seq + active_wal)
+Step 4: stage the file references and counters
+Step 5: commit the manifest and publish this flush's deletes
 Step 6: frozen_wal.close_and_delete() + clean any orphan WAL files
 Step 7: compaction trigger (Phase 6 — placeholder for now)
 
@@ -20,15 +18,13 @@ Crash safety:
     Step 5 mid-write → manifest is atomic (rename), either old or new
                        version is loaded; recovery WAL replay handles
                        both cases
-    Step 5 done, Step 6 not yet → manifest points to new files; WAL
-                                  still on disk → recovery replays WAL
-                                  but _seq dedup makes it idempotent
+    Step 5 done, Step 6 not yet → recovery skips the checkpointed WAL
 """
 
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List
 
 from milvus_lite.constants import ALL_PARTITIONS
 from milvus_lite.storage.data_file import write_data_file
@@ -60,29 +56,18 @@ def execute_flush(
         data_dir: Collection's root data directory.
         schema: Collection's schema.
         manifest: live Manifest object — will be mutated and saved.
-        delta_index: live DeltaIndex — will be mutated in Step 4.
-        new_wal_number: the WAL number that the Collection has already
-            switched to (Step 1). This goes into manifest.active_wal_number
-            so recovery knows where to pick up.
+        delta_index: live DeltaIndex, updated only after commit.
+        new_wal_number: first WAL to replay after this checkpoint.
     """
     # ── Step 2: materialize the frozen MemTable ─────────────────
     known_partitions = manifest.list_partitions()
     flushed = frozen_memtable.flush(known_partitions=known_partitions)
 
-    if not flushed:
-        # Empty MemTable. Still update active_wal_number and clean up the
-        # frozen WAL — otherwise we'd leave it orphaned forever.
-        manifest.active_wal_number = new_wal_number
-        manifest.save()
-        frozen_wal.close_and_delete()
-        _cleanup_old_wals(os.path.join(data_dir, "wal"), frozen_wal.number)
-        return
-
     max_seq = frozen_memtable.max_seq
 
     # Track what we wrote so we can update the manifest atomically.
-    written_data: List[tuple] = []   # (partition, rel_path)
-    written_delta: List[tuple] = []  # (partition, rel_path)
+    written_data: List[tuple[str, str]] = []   # (partition, rel_path)
+    written_delta: List[tuple[str, str]] = []  # (partition, rel_path)
 
     partitions_root = os.path.join(data_dir, "partitions")
 
@@ -106,27 +91,19 @@ def execute_flush(
             rel = write_delta_file(delta_table, partition_dir, seq_min, seq_max)
             written_delta.append((partition, rel))
 
-    # ── Step 4: in-memory commit (delta_index) ──────────────────
-    # We do this BEFORE manifest.save() so that any reader that opens
-    # the manifest at the new version will also see the matching delta
-    # entries in the in-memory index. (In Phase 3 there's only one
-    # writer/reader, but the ordering matters once concurrent search
-    # is added.)
-    for partition, (_data_table, delta_table) in flushed.items():
-        if delta_table is not None and delta_table.num_rows > 0:
-            delta_index.add_table(delta_table)
-
-    # ── Step 5: manifest commit ─────────────────────────────────
-    for partition, rel in written_data:
-        manifest.add_data_file(partition, rel)
-    for partition, rel in written_delta:
-        manifest.add_delta_file(partition, rel)
-
-    if max_seq >= 0:
-        manifest.current_seq = max_seq
-    manifest.active_wal_number = new_wal_number
-
-    manifest.save()
+    # A directory sync can fail after the manifest has already been replaced.
+    version = manifest.version
+    try:
+        manifest.commit_flush(written_data, written_delta, max_seq, new_wal_number)
+    finally:
+        if manifest.version != version:
+            try:
+                for partition, _ in written_delta:
+                    delta_index.add_table(flushed[partition][1])
+            except BaseException:
+                # Keep the MemTable (including all deletes) readable until reopen.
+                manifest.needs_recovery = True
+                raise
 
     # ── Step 6: WAL cleanup ─────────────────────────────────────
     frozen_wal.close_and_delete()

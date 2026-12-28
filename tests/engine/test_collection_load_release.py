@@ -275,6 +275,27 @@ def test_release_drops_segment_indexes(col):
         assert seg.index is None
 
 
+def test_background_snapshot_cannot_restore_released_index(col, monkeypatch):
+    col.insert([{"id": 1, "vec": _vec(1), "title": "x"}])
+    col.flush()
+    col._wait_for_bg()
+    col.create_index("title", {"index_type": "INVERTED"})
+    snapshot = col._segments_snapshot
+    [seg] = snapshot()
+    assert "title" in seg.scalar_indexes
+
+    # Reproduce release between the worker's initial load check and its build.
+    def release_after_snapshot():
+        segments = snapshot()
+        col.release()
+        return segments
+
+    monkeypatch.setattr(col, "_segments_snapshot", release_after_snapshot)
+    assert col._ensure_loaded_segments_indexed() == 0
+    assert col.load_state == "released"
+    assert "title" not in seg.scalar_indexes
+
+
 def test_release_when_no_index_is_noop(col):
     """Without an IndexSpec, release() should not change state away from loaded."""
     col.release()

@@ -188,8 +188,7 @@ def _serialized_write(method):
     @wraps(method)
     def locked(self, *args, **kwargs):
         with self._write_lock:
-            if self._bg_closed:
-                raise RuntimeError(f"Collection {self._name!r} is closed")
+            self._check_open()
             return method(self, *args, **kwargs)
 
     return locked
@@ -252,9 +251,10 @@ class Collection:
         ) + 1
 
         wal_dir = os.path.join(data_dir, "wal")
-        # Recovery may leave several WAL pairs, including after repeated restarts.
-        # They remain part of the budget until a successful checkpoint deletes them.
-        self._recovered_wal_bytes = WAL.existing_size_bytes(wal_dir)
+        # Count only WALs eligible for replay, even if checkpoint cleanup failed.
+        self._recovered_wal_bytes = WAL.existing_size_bytes(
+            wal_dir, min_number=self._manifest.active_wal_number,
+        )
         self._wal = WAL(
             wal_dir=wal_dir,
             wal_data_schema=self._wal_data_schema,
@@ -281,6 +281,9 @@ class Collection:
         # cache, and delta_index between the user thread (flush) and
         # the background worker (compaction + index build).
         self._maintenance_lock: threading.RLock = threading.RLock()
+        # Serialize release with individual background index builds without
+        # holding the maintenance lock during a slow build or waiting for one.
+        self._bg_index_lock = threading.Lock()
         # Single-threaded executor for background compaction + index
         # build. Insert returns as soon as data is persisted; heavy
         # work happens off the user thread.
@@ -1582,6 +1585,7 @@ class Collection:
         re-enable search.
         """
         with self._maintenance_lock:
+            self._check_open()
             if field_name in self._index_specs:
                 raise IndexAlreadyExistsError(
                     f"index already exists for field {field_name!r}; "
@@ -1660,6 +1664,7 @@ class Collection:
         only support one index per Collection) are left alone.
         """
         with self._maintenance_lock:
+            self._check_open()
             if not self._index_specs:
                 raise IndexNotFoundError("no index to drop")
             if field_name is not None and field_name not in self._index_specs:
@@ -1678,6 +1683,7 @@ class Collection:
         self._wait_for_bg()
 
         with self._maintenance_lock:
+            self._check_open()
             if not self._index_specs:
                 raise IndexNotFoundError("no index to drop")
             if field_name is not None and field_name not in self._index_specs:
@@ -1773,6 +1779,7 @@ class Collection:
         machine rolled back to released.
         """
         with self._maintenance_lock:
+            self._check_open()
             if self._load_state == "loaded":
                 return
             self._load_state = "loading"
@@ -1799,7 +1806,7 @@ class Collection:
         No-op if there's no IndexSpec (such collections never enter
         the released state — see Collection.__init__ for the rationale).
         """
-        with self._maintenance_lock:
+        with self._bg_index_lock, self._maintenance_lock:
             for seg in self._segment_cache.values():
                 seg.release_index()
             if not self._index_specs:
@@ -1967,10 +1974,10 @@ class Collection:
         compaction + index build are offloaded to the background worker.
 
         Synchronous (user thread blocks):
-            1. Freeze MemTable + WAL, swap in fresh ones
+            1. Freeze MemTable + WAL and prepare replacements
             2. Write data/delta parquet files
             3. Atomic manifest commit
-            4. Refresh segment cache for newly flushed segments
+            4. Publish the rotation and refresh the segment cache
             5. Build index for newly flushed segments (fast, small segments)
 
         Asynchronous (background thread):
@@ -1999,19 +2006,28 @@ class Collection:
         # (even for small newly-flushed segments) is deferred to the bg
         # worker so insert latency is bounded by parquet/manifest IO only.
         with self._maintenance_lock:
-            # Publish the rotation and the refreshed segments together to readers.
-            self._memtable, self._wal = new_memtable, new_wal
-            execute_flush(
-                frozen_memtable=frozen_memtable,
-                frozen_wal=frozen_wal,
-                data_dir=self._data_dir,
-                schema=self._schema,
-                manifest=self._manifest,
-                delta_index=self._delta_index,
-                new_wal_number=new_wal_number,
-            )
-            self._recovered_wal_bytes = 0
-            self._refresh_segment_cache()
+            version = self._manifest.version
+            try:
+                execute_flush(
+                    frozen_memtable=frozen_memtable,
+                    frozen_wal=frozen_wal,
+                    data_dir=self._data_dir,
+                    schema=self._schema,
+                    manifest=self._manifest,
+                    delta_index=self._delta_index,
+                    new_wal_number=new_wal_number,
+                )
+            finally:
+                # Keep pending writes in the same WAL until manifest replacement.
+                # A later cleanup failure must not roll back a committed flush.
+                if self._manifest.version != version and not self._manifest.needs_recovery:
+                    try:
+                        frozen_wal.close()
+                    except Exception:
+                        logger.exception("Failed to close committed WAL for %r", self._name)
+                    self._memtable, self._wal = new_memtable, new_wal
+                    self._recovered_wal_bytes = 0
+                    self._refresh_segment_cache()
 
         # ── Steps 5-7: async compaction + index build
         self._schedule_bg_maintenance()
@@ -2053,6 +2069,8 @@ class Collection:
         try:
             # Phase A: compaction (manifest + cache mutation) — under lock.
             with self._maintenance_lock:
+                if self._manifest.needs_recovery:
+                    return
                 for partition in self._manifest.list_partitions():
                     self._compaction_mgr.maybe_compact(
                         partition, self._manifest, self._delta_index
@@ -2107,8 +2125,12 @@ class Collection:
                     else spec.field_name in seg.indexes
                 )
                 if not has_index:
-                    self._build_or_load_segment_index(seg, spec)
-                    built += 1
+                    with self._bg_index_lock:
+                        # release() may have cleared the indexes since the snapshot.
+                        if self._load_state != "loaded":
+                            return built
+                        self._build_or_load_segment_index(seg, spec)
+                        built += 1
         return built
 
     def _cleanup_orphan_index_files(self) -> None:
@@ -2314,6 +2336,11 @@ class Collection:
 
     # ── lifecycle ───────────────────────────────────────────────
 
+    def _check_open(self) -> None:
+        if self._bg_closed:
+            raise RuntimeError(f"Collection {self._name!r} is closed")
+        self._manifest.check_writable()
+
     def close(self) -> None:
         """Flush any pending state and shut down the WAL.
 
@@ -2321,14 +2348,36 @@ class Collection:
         in-flight background compaction/index tasks, then shuts down
         the background executor.
         """
-        with self._write_lock:
-            if not self._bg_closed:
-                self.flush()
-                self._wal.close_and_delete()
-                self._bg_closed = True
-
-        # Concurrent close callers must all wait for the worker to finish.
-        self._bg_executor.shutdown(wait=True)
+        # Invalidate this writer even on flush failure, and join the worker
+        # outside the write lock without shutting it down if interrupted first.
+        should_shutdown = False
+        try:
+            with self._write_lock:
+                if self._bg_closed:
+                    should_shutdown = True
+                    return
+                # Flush can replace the active WAL before the manifest commits.
+                pending_wal = self._wal
+                try:
+                    if self._manifest.needs_recovery:
+                        pending_wal.close()
+                        return
+                    self.flush()
+                    self._wal.close_and_delete()
+                except BaseException:
+                    try:
+                        pending_wal.close()
+                    except Exception:
+                        logger.exception("Failed to close pending WAL for %r", self._name)
+                    raise
+                finally:
+                    # Synchronize invalidation with in-flight manifest updates.
+                    with self._maintenance_lock:
+                        self._bg_closed = True
+                    should_shutdown = True
+        finally:
+            if should_shutdown:
+                self._bg_executor.shutdown(wait=True)
 
     # ── introspection ───────────────────────────────────────────
 

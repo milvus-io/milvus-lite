@@ -15,6 +15,7 @@ from milvus_lite.exceptions import (
     DatabaseNotEmptyError,
     DatabaseNotFoundError,
     DataDirLockedError,
+    InvalidDatabaseNameError,
     SchemaValidationError,
 )
 from milvus_lite.schema.types import CollectionSchema, DataType, FieldSchema
@@ -108,6 +109,27 @@ def test_create_duplicate_database_raises(db):
         db.create_database("tenant_a")
     with pytest.raises(DatabaseAlreadyExistsError):
         db.create_database("default")
+
+
+@pytest.mark.parametrize("name", ["_", "_123abc", "Db_42", "a" * 255])
+def test_database_name_boundaries(db, name):
+    db.create_database(name)
+    assert db.has_database(name)
+    db.drop_database(name)
+    assert not db.has_database(name)
+
+
+@pytest.mark.parametrize(
+    "name", ["", "1db", "db-name", "db name", "db中文", "db\n", "a" * 256, "../db"]
+)
+def test_invalid_database_name_does_not_change_storage(db, tmp_path, name):
+    db.create_database("db")
+    with pytest.raises(InvalidDatabaseNameError):
+        db.create_database(name)
+    with pytest.raises(InvalidDatabaseNameError):
+        db.drop_database(name)
+    assert db.list_databases() == ["db", "default"]
+    assert not list((tmp_path / "data" / ".database-staging").iterdir())
 
 
 def test_create_database_invalid_properties_is_atomic_and_retryable(db):
