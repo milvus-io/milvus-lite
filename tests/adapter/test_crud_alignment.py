@@ -9,7 +9,7 @@
 
 import pytest
 
-from pymilvus import DataType, MilvusClient
+from pymilvus import DataType, MilvusClient, MilvusException
 
 
 def _setup(client, name, n=10):
@@ -56,6 +56,111 @@ def test_delete_by_filter_without_load(milvus_client):
     for i in range(5):
         assert i in ids
     milvus_client.drop_collection("del_nol")
+
+
+@pytest.mark.parametrize("flushed", [False, True])
+def test_delete_by_filter_respects_partition_name(milvus_client, flushed):
+    """delete(filter=..., partition_name=...) only deletes matching rows in that partition."""
+    name = f"del_part_flt_{int(flushed)}"
+    _setup(milvus_client, name, n=0)
+    milvus_client.create_partition(name, "p1")
+    milvus_client.create_partition(name, "p2")
+    milvus_client.insert(
+        name,
+        [
+            {"id": 1, "vec": [1.0, 0, 0, 0], "tag": "dup", "score": 10},
+            {"id": 2, "vec": [0, 1.0, 0, 0], "tag": "keep", "score": 20},
+        ],
+        partition_name="p1",
+    )
+    milvus_client.insert(
+        name,
+        [
+            {"id": 3, "vec": [0, 0, 1.0, 0], "tag": "dup", "score": 30},
+            {"id": 4, "vec": [0, 0, 0, 1.0], "tag": "dup", "score": 40},
+        ],
+        partition_name="p2",
+    )
+    if flushed:
+        milvus_client.flush(name)
+
+    res = milvus_client.delete(name, filter='tag == "dup"', partition_name="p1")
+    deleted_count = res["delete_count"] if isinstance(res, dict) else len(res)
+    assert deleted_count == 1
+
+    _load(milvus_client, name)
+    p1_ids = {
+        r["id"]
+        for r in milvus_client.query(
+            name, filter="id >= 0", partition_names=["p1"], output_fields=["id"]
+        )
+    }
+    p2_ids = {
+        r["id"]
+        for r in milvus_client.query(
+            name, filter="id >= 0", partition_names=["p2"], output_fields=["id"]
+        )
+    }
+    assert p1_ids == {2}
+    assert p2_ids == {3, 4}
+    milvus_client.drop_collection(name)
+
+
+@pytest.mark.parametrize("flushed", [False, True])
+def test_delete_by_ids_respects_partition_name(milvus_client, flushed):
+    """delete(ids=..., partition_name=...) does not delete rows belonging to other partitions."""
+    name = f"del_part_ids_{int(flushed)}"
+    _setup(milvus_client, name, n=0)
+    milvus_client.create_partition(name, "p1")
+    milvus_client.create_partition(name, "p2")
+    milvus_client.insert(
+        name,
+        [{"id": 1, "vec": [1.0, 0, 0, 0], "tag": "a", "score": 10}],
+        partition_name="p1",
+    )
+    milvus_client.insert(
+        name,
+        [
+            {"id": 2, "vec": [0, 1.0, 0, 0], "tag": "a", "score": 20},
+            {"id": 3, "vec": [0, 0, 1.0, 0], "tag": "b", "score": 30},
+        ],
+        partition_name="p2",
+    )
+    if flushed:
+        milvus_client.flush(name)
+
+    res = milvus_client.delete(name, ids=[1, 2], partition_name="p1")
+    deleted_count = res["delete_count"] if isinstance(res, dict) else len(res)
+    assert deleted_count == 1
+
+    _load(milvus_client, name)
+    p1_ids = {
+        r["id"]
+        for r in milvus_client.query(
+            name, filter="id >= 0", partition_names=["p1"], output_fields=["id"]
+        )
+    }
+    p2_ids = {
+        r["id"]
+        for r in milvus_client.query(
+            name, filter="id >= 0", partition_names=["p2"], output_fields=["id"]
+        )
+    }
+    assert p1_ids == set()
+    assert p2_ids == {2, 3}
+    milvus_client.drop_collection(name)
+
+
+def test_delete_unknown_partition_raises(milvus_client):
+    """delete(..., partition_name=...) raises when the target partition does not exist."""
+    _setup(milvus_client, "del_part_missing", n=2)
+    with pytest.raises(MilvusException):
+        milvus_client.delete(
+            "del_part_missing", filter='tag == "nonexistent"', partition_name="ghost"
+        )
+    with pytest.raises(MilvusException):
+        milvus_client.delete("del_part_missing", ids=[0], partition_name="ghost")
+    milvus_client.drop_collection("del_part_missing")
 
 
 # ---------------------------------------------------------------------------
