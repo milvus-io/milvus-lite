@@ -350,6 +350,11 @@ class MemTable:
 
         return pks, seqs_arr, vectors_arr, row_refs, table
 
+    def row_partition(self, batch_idx: int, row_idx: int) -> str:
+        """Read just the partition of a row pinned by to_search_snapshot."""
+        with self._lock:
+            return self._insert_batches[batch_idx].column("_partition")[row_idx].as_py()
+
     def materialize_row(self, batch_idx: int, row_idx: int) -> dict:
         """Materialize a single row dict from batch references.
 

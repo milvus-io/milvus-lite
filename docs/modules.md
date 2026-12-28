@@ -1781,6 +1781,13 @@ class Collection:
             PartitionNotFoundError: Specified Partition does not exist
         """
 
+    def delete_by_expr(self, expr: str, partition_name: Optional[str] = None) -> List:
+        """Select live keys and delete them under the same collection writer lock.
+
+        Return the affected keys. The filter must be nonempty. This write
+        works on released collections without changing their load state.
+        """
+
     # --- Read operations (partition_names: plural List[str]) ---
 
     def get(
@@ -1920,6 +1927,9 @@ class Collection:
 
     def get_index_info(self) -> Optional[dict]:
         """Phase 9.3: Return IndexSpec.to_dict() or None."""
+
+    def index_specs_snapshot(self) -> Dict[str, IndexSpec]:
+        """Copy the field-to-spec mapping under the maintenance lock."""
 
     def load(self) -> None:
         """Phase 9.3: State machine released -> loading -> loaded.
@@ -2670,13 +2680,13 @@ def run_server(
 | `ShowPartitions` | `col.list_partitions()` | |
 | `Insert` / `Upsert` | `col.insert(records, partition)` | translator: records.py — FieldData column-row transposition |
 | `Delete(ids=)` | `col.delete(pks, partition)` | |
-| `Delete(filter=)` | `col.query(filter) -> extract pk -> col.delete` | |
+| `Delete(filter=)` | `col.delete_by_expr(filter, partition)` | |
 | `Query` | `col.query(expr, output_fields, partition_names, limit)` or `col.get(pks, ...)` | id expression goes to get; iterator requests use PK-ordered `col.query` |
 | `Search` | `col.search(query_vectors, top_k, metric_type, partition_names, expr, output_fields)` | translator: search.py + result.py; supports exactly one public L2 Function Chain; public Function Chains reject FunctionScore/ranker and `order_by_fields` before ANN Search |
 | `HybridSearch` | existing hybrid rerank path | Public Function Chains are unsupported and rejected |
 | `CreateIndex` | `col.create_index(field, params)` | translator: index.py |
 | `DropIndex` | `col.drop_index(field)` | |
-| `DescribeIndex` | `col.get_index_info()` | |
+| `DescribeIndex` | `col.index_specs_snapshot()` | |
 | `LoadCollection` | `col.load()` | |
 | `ReleaseCollection` | `col.release()` | |
 | `GetLoadState` | `col.load_state` enum mapping | |

@@ -122,7 +122,7 @@ grpc = ["grpcio>=1.50", "protobuf>=4.21"]
 | `insert(collection, data, partition_name=None)` | `Insert` | `col.insert(records, partition_name)` | **Most complex conversion** — InsertRequest.fields_data is a columnar FieldData structure that needs to be transposed into a records list |
 | `upsert(collection, data, partition_name=None)` | `Upsert` | `col.insert(records, partition_name)` | Engine insert already has upsert semantics; both RPCs share the same servicer method |
 | `delete(collection, ids=, partition_name=None)` | `Delete` | `col.delete(pks, partition_name)` | When DeleteRequest's expr field is in `id in [...]` form, take the pk path |
-| `delete(collection, filter=, partition_name=None)` | `Delete` | `col.query(filter) → extract pk → col.delete(pks)` | Expression-based delete: query to find pks first, then delete |
+| `delete(collection, filter=, partition_name=None)` | `Delete` | `col.delete_by_expr(filter, partition_name)` | The collection holds its writer lock from matching through deletion and leaves the load state unchanged. |
 | `get(collection, ids=, partition_names=, output_fields=)` | `Query`(`id in [...]` expr) | `col.get(pks, partition_names, expr)` | pymilvus get actually goes through the Query RPC |
 | `query(collection, filter, output_fields, limit, partition_names)` | `Query` | `col.query(expr, output_fields, partition_names, limit)` | Direct mapping |
 
@@ -139,8 +139,8 @@ grpc = ["grpcio>=1.50", "protobuf>=4.21"]
 | pymilvus | Milvus RPC | engine API | Notes |
 |---|---|---|---|
 | `create_index(collection, index_params)` | `CreateIndex` | `col.create_index(field, params)` | Translator converts IndexParams' KeyValuePair list to IndexSpec |
-| `drop_index(collection, field_name, index_name)` | `DropIndex` | `col.drop_index(field)` | index_name is ignored (engine only supports one index per field) |
-| `describe_index(collection, field_name)` | `DescribeIndex` | `col.get_index_info()` | IndexSpec → IndexDescription proto |
+| `drop_index(collection, field_name, index_name)` | `DropIndex` | `col.drop_index(field)` | Resolve the field name or legacy `<field>_idx` alias from a snapshot. An unknown name returns INDEX_NOT_FOUND. |
+| `describe_index(collection, field_name)` | `DescribeIndex` | `col.index_specs_snapshot()` | Resolve and encode the requested indexes from the same snapshot. |
 | `list_indexes(collection)` | `DescribeIndex` (pymilvus wrapper) | `col.list_indexes()` / `DescribeIndex` | Returns field-name index names for pymilvus iterator compatibility |
 | `get_index_state` / `get_index_build_progress` | `GetIndexState` / `GetIndexBuildProgress` | Engine build is synchronous, always returns `Finished` / `100%` | Trivial implementation |
 

@@ -65,6 +65,7 @@ from milvus_lite.engine.projection import (
 )
 from milvus_lite.exceptions import (
     CollectionNotFoundError,
+    IndexNotFoundError,
     MilvusLiteError,
     SchemaValidationError,
 )
@@ -115,6 +116,20 @@ def _extract_time_fields(pairs) -> str | None:
 
 
 _hit_score_for_chain = hit_score_for_chain
+
+
+def _resolve_index_field(request, specs) -> str | None:
+    """Resolve a field name or its legacy <field>_idx alias if known."""
+    if request.field_name:
+        return request.field_name
+    name = request.index_name
+    if not name:
+        return None
+    if name in specs:
+        return name
+    if name.endswith("_idx") and name[:-4] in specs:
+        return name[:-4]
+    return None
 
 
 class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
@@ -356,40 +371,22 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
             )
 
     def Delete(self, request, context):
-        """Two paths:
-
-        1. Filter expression looks like ``id in [1,2,3]`` → extract pks
-           and call ``col.delete(pks=[...])`` directly. This is what
-           pymilvus emits for ``client.delete(ids=[...])``.
-
-        2. Any other expression → fall back to "query → extract pks →
-           delete". The cost is one extra read pass; it's the only way
-           to honor delete-by-filter without engine-native support.
-        """
+        """Translate literal PK lists directly and delegate filters to the writer."""
         try:
             col = self._get_collection(request, context)
             partition_name = request.partition_name or None
             expr = render_expr_template(
                 request.expr,
                 getattr(request, "expr_template_values", None),
-            ) or None
+            )
 
             pks = self._extract_pks_from_expr(expr, col)
             if pks is None:
-                # Fall back: query to find matching pks, then delete.
-                # Temporarily ensure loaded state for the query, then
-                # restore — delete should not require explicit load().
-                original_state = col._load_state
-                if original_state != "loaded":
-                    col._load_state = "loaded"
-                try:
-                    hits = col.query(expr, output_fields=[col._pk_name])
-                finally:
-                    if original_state != "loaded":
-                        col._load_state = original_state
-                pks = [r[col._pk_name] for r in hits]
+                pks = col.delete_by_expr(expr, partition_name=partition_name)
+                count = len(pks)
+            else:
+                count = col.delete(pks, partition_name=partition_name)
 
-            count = col.delete(pks, partition_name=partition_name)
             return milvus_pb2.MutationResult(
                 status=common_pb2.Status(**success_status_kwargs()),
                 IDs=self._build_ids_proto(pks, col),
@@ -743,15 +740,12 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
     def DropIndex(self, request, context):
         try:
             col = self._get_collection(request, context)
-            field_name = request.field_name or None
-            # Resolve index_name → field_name if field_name not provided
-            if field_name is None and request.index_name:
-                # Our naming convention: "{field_name}_idx"
-                idx_name = request.index_name
-                for fn in col._index_specs:  # noqa: SLF001
-                    if f"{fn}_idx" == idx_name:
-                        field_name = fn
-                        break
+            field_name = _resolve_index_field(request, col.index_specs_snapshot())
+            # Only an unnamed request can mean drop all indexes.
+            if request.index_name and field_name is None:
+                raise IndexNotFoundError(
+                    f"no index {request.index_name!r} on collection {col.name!r}"
+                )
             col.drop_index(field_name)
             return common_pb2.Status(**success_status_kwargs())
         except MilvusLiteError as e:
@@ -772,39 +766,26 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
         indexes synchronously inside ``load()``.
         """
         try:
-            from milvus_lite.exceptions import IndexNotFoundError as _INFE
-
             col = self._get_collection(request, context)
-            all_specs = col._index_specs  # noqa: SLF001
+            all_specs = col.index_specs_snapshot()
 
             if not all_specs:
-                raise _INFE(
+                raise IndexNotFoundError(
                     f"no index on collection {request.collection_name!r}"
                 )
 
-            # Resolve field_name: try request.field_name first, then
-            # index_name (pymilvus sends field_name as index_name).
-            field_name = request.field_name
-            if not field_name and request.index_name:
-                # index_name might be the field_name directly, or
-                # "{field_name}_idx" convention
-                idx_name = request.index_name
-                if idx_name in all_specs:
-                    field_name = idx_name
-                elif idx_name.endswith("_idx"):
-                    candidate = idx_name[:-4]
-                    if candidate in all_specs:
-                        field_name = candidate
-
+            field_name = _resolve_index_field(request, all_specs)
             if field_name:
                 spec = all_specs.get(field_name)
                 if spec is None:
-                    raise _INFE(
+                    raise IndexNotFoundError(
                         f"no index on field {field_name!r} of "
                         f"collection {request.collection_name!r}"
                     )
                 specs_to_report = [spec]
             else:
+                # PyMilvus polls custom names after CreateIndex and selects
+                # the field from the list. Lite only persists field names.
                 specs_to_report = list(all_specs.values())
 
             num_ent = col.num_entities

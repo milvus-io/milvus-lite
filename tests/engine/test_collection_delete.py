@@ -10,7 +10,9 @@ Covers:
     - search/get both honor deletes
 """
 
+from concurrent.futures import ThreadPoolExecutor, wait
 import os
+from threading import Event
 
 import pytest
 
@@ -88,6 +90,61 @@ def test_delete_unknown_pk_no_error(col):
     assert n == 1
     # No insert ever happened, so no record either way.
     assert col.get(["ghost"]) == []
+
+
+def test_filtered_delete_serializes_matching_and_tombstone(col, monkeypatch):
+    """Replacing the matched row cannot slip between the scan and delete."""
+    col.insert([_make_record(1)])
+    matched, resume, started = Event(), Event(), Event()
+    delete = col.delete
+
+    def pause_delete(*args, **kwargs):
+        matched.set()
+        assert resume.wait(10)
+        return delete(*args, **kwargs)
+
+    def replace():
+        started.set()
+        return col.upsert([{"id": "doc_0001", "title": "new", "vec": [1, 0, 0, 0]}])
+
+    monkeypatch.setattr(col, "delete", pause_delete)
+    with ThreadPoolExecutor(2) as pool:
+        deletion = pool.submit(col.delete_by_expr, 'title == "t1"')
+        try:
+            assert matched.wait(5)
+            update = pool.submit(replace)
+            assert started.wait(5)
+            assert not wait([update], timeout=0.2).done
+        finally:
+            resume.set()
+        assert deletion.result(timeout=5) == ["doc_0001"]
+        assert update.result(timeout=5) == ["doc_0001"]
+    assert col.get(["doc_0001"])[0]["title"] == "new"
+
+
+def test_filtered_delete_matches_live_partition_while_released(col):
+    col.create_partition("archive")
+    col.create_index("title", {"index_type": "INVERTED"})
+    col.insert([_make_record(i) for i in range(4)], partition_name="archive")
+    col.flush()
+    col.release()
+    col.insert([_make_record(1)])  # moved out of archive
+    col.insert([_make_record(4)], partition_name="archive")
+    col.delete(["doc_0002"])
+    col.upsert([{"id": "doc_0003", "title": "keep"}], partition_name="archive")
+
+    with pytest.raises(PartitionNotFoundError):
+        col.delete_by_expr('title == "missing"', partition_name="unknown")
+    with pytest.raises(SchemaValidationError):
+        col.delete_by_expr("")
+    assert col.delete_by_expr('title != "keep"', partition_name="archive") == [
+        "doc_0000", "doc_0004",
+    ]
+    assert col.delete_by_expr('title != "keep"', partition_name="archive") == []
+    assert col.load_state == "released"
+    col.flush()
+    col.load()
+    assert {row["id"] for row in col.query()} == {"doc_0001", "doc_0003"}
 
 
 def test_delete_then_get_returns_empty(col):

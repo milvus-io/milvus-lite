@@ -625,6 +625,41 @@ class Collection:
 
         return len(pks)
 
+    @_serialized_write
+    def delete_by_expr(
+        self, expr: str, partition_name: Optional[str] = None,
+    ) -> List[Any]:
+        """Match and delete under one writer lock, even while released.
+
+        A concurrent upsert must not replace a matching row between the
+        filter scan and the tombstone. Return the keys for MutationResult.
+        """
+        if not isinstance(expr, str) or not expr.strip():
+            raise SchemaValidationError("delete requires a non-empty filter")
+        if partition_name is not None and not self._manifest.has_partition(partition_name):
+            raise PartitionNotFoundError(partition_name)
+
+        compiled = self._compile_filter(expr)
+        # Tombstones are collection-wide. Resolve the newest version first
+        # so a stale row in the requested partition cannot delete a newer
+        # version of the same key in another partition.
+        keys, sources, live = self._matching_rows(
+            self._read_snapshot(), compiled, partition_names=None,
+        )
+        pks = []
+        for i in live:
+            if partition_name is not None:
+                source, ref = sources[i]
+                partition = (
+                    source.partition if isinstance(source, Segment)
+                    else source.row_partition(*ref)
+                )
+                if partition != partition_name:
+                    continue
+            pks.append(keys[i])
+        self.delete(pks, partition_name=partition_name)
+        return pks
+
     def get(
         self,
         pks: List[Any],
@@ -1305,9 +1340,8 @@ class Collection:
         projection_plan = build_projection_plan(
             output_fields, self._schema, api_kind="query"
         )
-        indexed_filter_plan = self._indexed_filter_plan(compiled_filter)
-
-        seg_snap, delta_snap, mt = self._read_snapshot()
+        snapshot = self._read_snapshot()
+        seg_snap, delta_snap, mt = snapshot
 
         from milvus_lite.search.assembler import materialize_record
 
@@ -1329,30 +1363,11 @@ class Collection:
                     for src in page
                 ]
 
-        all_pks, all_seqs, _all_vectors, all_rec_sources, filter_mask = assemble_candidates(
-            segments=seg_snap,
-            memtable=mt,
-            vector_field=self._vector_name,
-            partition_names=partition_names,
-            filter_compiled=compiled_filter,
-            indexed_filter_plan=indexed_filter_plan,
+        all_pks, all_rec_sources, live_indices = self._matching_rows(
+            snapshot, compiled_filter, partition_names,
         )
-
-        if not all_pks:
-            return []
-
-        # Combine bitmap (dedup + tombstone) with filter_mask via build_valid_mask.
-        from milvus_lite.search.bitmap import build_valid_mask
-        # Use the DeltaIndex captured with seg_snap above; bg GC may
-        # mutate the live DeltaIndex after candidate assembly starts.
-        mask = build_valid_mask(
-            all_pks, all_seqs, delta_snap,
-            filter_mask=filter_mask, memtable=mt,
-        )
-
         # Deferred materialization: only materialize records that pass the mask.
         effective_limit = (offset + limit) if limit is not None else None
-        live_indices = np.flatnonzero(mask)
         if order_by_pk:
             live_indices = sorted(
                 live_indices,
@@ -1365,6 +1380,25 @@ class Collection:
             if effective_limit is not None and len(out) >= effective_limit:
                 break
         return out[offset:]
+
+    def _matching_rows(self, snapshot, compiled_filter, partition_names):
+        """Share scalar filtering and visibility between query and delete."""
+        from milvus_lite.search.bitmap import build_valid_mask
+
+        seg_snap, delta_snap, mt = snapshot
+        all_pks, all_seqs, _, all_rec_sources, filter_mask = assemble_candidates(
+            segments=seg_snap,
+            memtable=mt,
+            vector_field=None,
+            partition_names=partition_names,
+            filter_compiled=compiled_filter,
+            indexed_filter_plan=self._indexed_filter_plan(compiled_filter),
+        )
+        mask = build_valid_mask(
+            all_pks, all_seqs, delta_snap,
+            filter_mask=filter_mask, memtable=mt,
+        )
+        return all_pks, all_rec_sources, np.flatnonzero(mask)
 
     def _index_dir(self, partition: str) -> str:
         """Phase 9.4: canonical path for a partition's index sidecar dir.
@@ -1417,9 +1451,10 @@ class Collection:
     def _indexed_filter_plan(self, compiled_filter):
         if compiled_filter is None:
             return None
+        specs = self.index_specs_snapshot()
         indexed_fields = {
             field_name for field_name in compiled_filter.fields
-            if _is_scalar_index_spec(self._index_specs.get(field_name))
+            if _is_scalar_index_spec(specs.get(field_name))
         }
         if not indexed_fields:
             return None
@@ -1757,12 +1792,18 @@ class Collection:
             if not self._index_specs:
                 self._load_state = "loaded"
 
+    def index_specs_snapshot(self) -> Dict[str, IndexSpec]:
+        """Pin the frozen specs without exposing the mutable field mapping."""
+        with self._maintenance_lock:
+            return self._index_specs.copy()
+
     def has_index(self, field_name: Optional[str] = None) -> bool:
         """True iff create_index has been called (and not dropped).
         If field_name is given, checks that specific field."""
-        if field_name is not None:
-            return field_name in self._index_specs
-        return bool(self._index_specs)
+        with self._maintenance_lock:
+            if field_name is not None:
+                return field_name in self._index_specs
+            return bool(self._index_specs)
 
     def list_indexes(self) -> List[str]:
         """Return index names for this collection.
@@ -1771,16 +1812,14 @@ class Collection:
         ``anns_field``, so MilvusLite reports the field name as the
         public index name.
         """
-        return sorted(self._index_specs)
+        return sorted(self.index_specs_snapshot())
 
     def get_index_info(self, field_name: Optional[str] = None) -> Optional[dict]:
         """Return IndexSpec as dict. If field_name is None, returns first."""
-        if field_name is not None:
-            spec = self._index_specs.get(field_name)
-            return spec.to_dict() if spec else None
-        if not self._index_specs:
-            return None
-        return next(iter(self._index_specs.values())).to_dict()
+        specs = self.index_specs_snapshot()
+        spec = (specs.get(field_name) if field_name is not None
+                else next(iter(specs.values()), None))
+        return spec.to_dict() if spec else None
 
     def load(self) -> None:
         """Move to the loaded state. Build or load a VectorIndex per
@@ -1962,7 +2001,7 @@ class Collection:
             "num_entities": self.num_entities,
             "load_state": self._load_state,
             "index_specs": {
-                k: v.to_dict() for k, v in self._index_specs.items()
+                k: v.to_dict() for k, v in self.index_specs_snapshot().items()
             },
         }
 
@@ -2126,13 +2165,12 @@ class Collection:
 
         Returns number of indexes built/loaded.
         """
-        if self._load_state != "loaded" or not self._index_specs:
-            return 0
-        # Snapshot both collections — bg index build runs without the
-        # maintenance lock, so the main thread may concurrently add
-        # new segments to _segment_cache or touch _index_specs.
-        specs = tuple(self._index_specs.values())
-        segs = self._segments_snapshot()
+        # Pin the specs and segments together, then build outside the lock.
+        with self._maintenance_lock:
+            if self._load_state != "loaded" or not self._index_specs:
+                return 0
+            specs = tuple(self._index_specs.values())
+            segs = self._segments_snapshot()
         built = 0
         for spec in specs:
             for seg in segs:

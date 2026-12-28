@@ -127,7 +127,8 @@ def assemble_candidates(
             continue
         pk_chunks.append(list(seg.pks))
         seq_chunks.append(seg.seqs)
-        vec_chunks.append(seg.vectors)
+        if vector_field is not None:
+            vec_chunks.append(seg.vectors)
         # Store (segment, row_idx) refs — NO row_to_dict call here
         rec_source_chunks.append([(seg, i) for i in range(seg.num_rows)])
         if filter_compiled is not None:
