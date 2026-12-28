@@ -1462,14 +1462,23 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
         )
 
     def ManualCompaction(self, request, context):
-        """Compaction runs automatically after flush. pymilvus
-        exposes compact() → ManualCompaction, but the engine doesn't
-        have an on-demand trigger via the Collection API yet. Return
-        success so pymilvus clients don't crash — the effect is already
-        achieved by the automatic post-flush compaction."""
-        return milvus_pb2.ManualCompactionResponse(
-            status=common_pb2.Status(**success_status_kwargs()),
-        )
+        """Force-compact the collection to reclaim deleted rows and merge
+        eligible segments immediately."""
+        try:
+            col = self._get_collection(request, context)
+            col.compact()
+            return milvus_pb2.ManualCompactionResponse(
+                status=common_pb2.Status(**success_status_kwargs()),
+            )
+        except MilvusLiteError as e:
+            return milvus_pb2.ManualCompactionResponse(
+                status=common_pb2.Status(**to_status_kwargs(e)),
+            )
+        except Exception as e:
+            logger.exception("ManualCompaction failed: %s", e)
+            return milvus_pb2.ManualCompactionResponse(
+                status=common_pb2.Status(code=_UNEXPECTED_ERROR, reason=str(e)),
+            )
 
     def GetCompactionState(self, request, context):
         return milvus_pb2.GetCompactionStateResponse(
