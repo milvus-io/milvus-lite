@@ -98,48 +98,64 @@ def test_planner_falls_back_for_dynamic_field_in_and_null():
     assert plan_indexed_filter(compile_filter("color is null", schema), {"age"}) is None
 
 
-@pytest.mark.parametrize('expr,kind', [
-    ('age > 20 and (category like "t%" and age < 40)', 'partial'),
-    ('age > 20 and age < 40', 'full'),
-    ('category like "t%" and category != "news"', 'none'),
-    ('age > 20 or category like "t%"', 'none'),
-    ('not (age > 20 and category like "t%")', 'none'),
-])
-def test_partial_planner(expr, kind):
-    from milvus_lite.index.scalar import PartialIndexedFilterPlan
-    schema = CollectionSchema(fields=[
-        FieldSchema(name='id', dtype=DataType.INT64, is_primary=True),
-        FieldSchema(name='age', dtype=DataType.INT64, nullable=True),
-        FieldSchema(name='category', dtype=DataType.VARCHAR, max_length=64),
-    ])
-    plan = plan_indexed_filter(compile_filter(expr, schema), {'age'})
-    if kind == 'none':
-        assert plan is None
-    elif kind == 'partial':
-        assert isinstance(plan, PartialIndexedFilterPlan)
-        assert plan.residual.backend == 'arrow'
-        assert plan.residual.referenced_columns == {'category'}
-    else:
-        assert plan is not None and not isinstance(plan, PartialIndexedFilterPlan)
-
-
-def test_partial_planner_keeps_unsafe_comparisons_in_residual():
-    from milvus_lite.index.scalar import PartialIndexedFilterPlan
-
-    schema = CollectionSchema(fields=[
+@pytest.fixture
+def partial_schema():
+    return CollectionSchema(fields=[
         FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
-        FieldSchema(name="age", dtype=DataType.INT64, nullable=True),
-        FieldSchema(name="score", dtype=DataType.FLOAT),
+        FieldSchema(name="tenant", dtype=DataType.VARCHAR, max_length=64, nullable=True),
         FieldSchema(name="metadata", dtype=DataType.JSON),
-    ])
-    compiled = compile_filter(
-        "id == 1 and age < 1.5 and age not in [2] and (score > 0 or score == 1) "
-        "and metadata['ok'] == true", schema,
-    )
-    plan = plan_indexed_filter(compiled, {"id", "age", "score"})
+        FieldSchema(name="tags", dtype=DataType.ARRAY, element_type=DataType.VARCHAR,
+                    max_capacity=8, max_length=64),
+    ], enable_dynamic_field=True)
+
+
+@pytest.mark.parametrize("expr", [
+    "tenant == 'a' and metadata['file_id'] == 'x'",
+    "'x' == metadata['nested']['file_id'] and 'a' == tenant",
+])
+def test_partial_planner_varchar_and_json(partial_schema, expr):
+    from milvus_lite.index.scalar import PartialIndexedFilterPlan
+
+    compiled = compile_filter(expr, partial_schema)
+    assert plan_indexed_filter(compiled, set()) is None
+    plan = plan_indexed_filter(compiled, {"tenant"})
     assert isinstance(plan, PartialIndexedFilterPlan)
-    assert plan.required_fields == {"id"}
-    assert plan.residual.referenced_columns == {"age", "score", "metadata"}
+    assert plan.required_fields == {"tenant"}
+    assert plan.residual.backend == "python"
+    assert set(plan.residual.fields) == {"metadata"}
+    assert plan.residual.referenced_columns == {"metadata"}
+
+
+@pytest.mark.parametrize("expr", [
+    "id == 1 and metadata['file_id'] == 'x'",
+    "tenant in ['a'] and metadata['file_id'] == 'x'",
+    "tenant != 'a' and metadata['file_id'] == 'x'",
+    "tenant == 'a' and metadata['file_id'] == 1",
+    "tenant == 'a' and metadata['file_id'] is null",
+    "tenant == 'a' and tags[0] == 'x'",
+    "tenant == 'a' and dynamic_doc['file_id'] == 'x'",
+    "tenant == 'a' and tag == 'x'",
+    "tenant == 'a' and tag is not null",
+    "id in [1, 2, 3] and tag == 1",
+    "tenant == 'a' and tenant like 'a%'",
+    "tenant == 'a' and true",
+    "tenant == 'a' or metadata['file_id'] == 'x'",
+    "not (tenant == 'a' and metadata['file_id'] == 'x')",
+    "tenant == 'a' and metadata['file_id'] == 'x' and id > 0",
+    "tenant == 'a' and (metadata['file_id'] == 'x' and id > 0)",
+])
+def test_partial_planner_falls_back_outside_whitelist(partial_schema, expr):
+    compiled = compile_filter(expr, partial_schema)
+    assert plan_indexed_filter(compiled, {"tenant", "id"}) is None
+
+
+def test_fully_indexed_filter_keeps_original_plan(partial_schema):
+    from milvus_lite.index.scalar import IndexedFilterPlan
+
+    compiled = compile_filter("tenant == 'a' and (id > 1 or id == 0)", partial_schema)
+    plan = plan_indexed_filter(compiled, {"tenant", "id"})
+    assert isinstance(plan, IndexedFilterPlan)
+    assert plan.required_fields == {"tenant", "id"}
 
 
 @pytest.mark.parametrize("condition", ["age < 1.5", "age in [1.5]"])
@@ -164,34 +180,49 @@ def test_partial_filter_preserves_arrow_integer_cast_checks(condition):
         evaluate_segment_filter(seg, compiled, plan)
 
 
-@pytest.mark.parametrize("age", [0, 18])
-def test_partial_filter_dense_candidates_reuse_projected_columns(monkeypatch, age):
+@pytest.mark.parametrize("tenants,expected", [
+    (["a", "a"], [True, False]),
+    (["b", "a"], [False, False]),
+])
+def test_partial_filter_segment_projection(partial_schema, monkeypatch, tenants, expected):
     from types import SimpleNamespace
 
     import milvus_lite.search.filter as filters
     from milvus_lite.search.indexed_filter import evaluate_segment_filter
 
-    schema = CollectionSchema(fields=[
-        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
-        FieldSchema(name="age", dtype=DataType.INT64),
-        FieldSchema(name="category", dtype=DataType.VARCHAR, max_length=64, nullable=True),
-    ])
-    table = _table().slice(0, 4)
-    index = ScalarInvertedIndex.build(table, "age", DataType.INT64)
-    seg = SimpleNamespace(table=table, scalar_indexes={"age": index})
-    compiled = compile_filter(f"age > {age} and category like 't%'", schema)
-    plan = plan_indexed_filter(compiled, {"age"})
+    table = pa.table({
+        "tenant": tenants,
+        "metadata": ['{"file_id":"x"}', '{"file_id":null}'],
+    })
+    compiled = compile_filter("tenant == 'a' and metadata['file_id'] == 'x'", partial_schema)
+    plan = plan_indexed_filter(compiled, {"tenant"})
+    seg = SimpleNamespace(table=table, scalar_indexes={})
+    # A segment without the index must evaluate both predicates.
+    assert evaluate_segment_filter(seg, compiled, plan).tolist() == expected
+
+    class ProjectionSpy:
+        column_names = table.column_names
+
+        def select(self, columns):
+            assert columns == ["metadata"]
+            return table.select(columns)
+
+        def take(self, rows):
+            pytest.fail("take() must run after projection")
+
+    seg.table = ProjectionSpy()
+    seg.scalar_indexes["tenant"] = ScalarInvertedIndex.build(table, "tenant", DataType.VARCHAR)
     original = filters.evaluate_mask
 
     def check_projection(residual, projected):
-        assert projected.column_names == ["category"]
-        assert (projected["category"].chunk(0).buffers()[-1].address
-                == table["category"].chunk(0).buffers()[-1].address)
+        assert projected.column_names == ["metadata"]
+        if projected.num_rows == table.num_rows:
+            assert (projected["metadata"].chunk(0).buffers()[-1].address
+                    == table["metadata"].chunk(0).buffers()[-1].address)
         return original(residual, projected)
 
     monkeypatch.setattr(filters, "evaluate_mask", check_projection)
-    mask = evaluate_segment_filter(seg, compiled, plan)
-    assert mask.tolist() == [age == 0, False, True, False]
+    assert evaluate_segment_filter(seg, compiled, plan).tolist() == expected
 
 
 def test_python_projects_before_materialization():

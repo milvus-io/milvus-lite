@@ -147,7 +147,6 @@ class CompiledExpr:
     fields: Dict[str, FieldInfo]
     backend: str   # "arrow" | "python"
     source: str    # original expression string (for error messages)
-    has_numeric_promotion: bool = False
 
     @cached_property
     def referenced_columns(self) -> frozenset[str]:
@@ -329,7 +328,6 @@ def compile_expr(
         fields=fields_used,
         backend=backend,
         source=source,
-        has_numeric_promotion=ctx.has_numeric_promotion,
     )
 
 
@@ -344,7 +342,6 @@ class _CompileCtx:
     enable_dynamic_field: bool
     has_meta_access: bool
     requires_python: bool
-    has_numeric_promotion: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -375,8 +372,6 @@ def _check_node(node: Expr, ctx: "_CompileCtx") -> str:
         elem_types = [_check_node(e, ctx) for e in node.elements]
         first = elem_types[0]
         for t in elem_types[1:]:
-            if t != first:
-                ctx.has_numeric_promotion = True
             if not _types_compatible(first, t):
                 raise FilterTypeError(
                     f"list elements must be of compatible types, "
@@ -417,8 +412,6 @@ def _check_node(node: Expr, ctx: "_CompileCtx") -> str:
     if isinstance(node, CmpOp):
         left_type = _check_node(node.left, ctx)
         right_type = _check_node(node.right, ctx)
-        if {left_type, right_type} == {SEM_INT, SEM_FLOAT}:
-            ctx.has_numeric_promotion = True
         if not _types_compatible(left_type, right_type):
             left_desc = _describe_operand(node.left, left_type)
             right_desc = _describe_operand(node.right, right_type)
@@ -434,8 +427,6 @@ def _check_node(node: Expr, ctx: "_CompileCtx") -> str:
         field_type = _check_node(node.field, ctx)
         if node.values.elements:
             list_type = _check_node(node.values, ctx)
-            if {field_type, list_type} == {SEM_INT, SEM_FLOAT}:
-                ctx.has_numeric_promotion = True
             if list_type != "empty" and not _types_compatible(field_type, list_type):
                 raise FilterTypeError(
                     f"'in' list elements ({list_type}) incompatible with "
@@ -470,8 +461,6 @@ def _check_node(node: Expr, ctx: "_CompileCtx") -> str:
     if isinstance(node, ArithOp):
         left_type = _check_node(node.left, ctx)
         right_type = _check_node(node.right, ctx)
-        if node.op == "/" or {left_type, right_type} == {SEM_INT, SEM_FLOAT}:
-            ctx.has_numeric_promotion = True
         if node.op in ("+", "-"):
             if left_type == SEM_TIMESTAMPTZ and right_type == SEM_INTERVAL:
                 return SEM_TIMESTAMPTZ

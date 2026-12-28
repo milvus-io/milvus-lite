@@ -12,20 +12,18 @@ from milvus_lite.search.filter.ast import (
     And,
     BoolLit,
     CmpOp,
-    Expr,
     FieldRef,
     FloatLit,
     InOp,
     IntLit,
     IsNullOp,
     ListLit,
-    MetaAccess,
     Or,
+    PathAccess,
     StringLit,
-    TextMatchOp,
     TimestampLit,
 )
-from milvus_lite.search.filter.semantic import SEM_FLOAT, SEM_INT, CompiledExpr
+from milvus_lite.search.filter.semantic import CompiledExpr
 
 
 @dataclass(frozen=True)
@@ -113,91 +111,50 @@ _REVERSE_OP = {
 class PartialIndexedFilterPlan:
     indexed_plan: IndexedFilterPlan
     residual: CompiledExpr
-    requires_full_batch: bool
 
     @property
     def required_fields(self) -> frozenset[str]:
         return self.indexed_plan.required_fields
 
 
-def _safe_for_partial(plan: IndexedFilterPlan, compiled: CompiledExpr) -> bool:
-    """Only remove predicates that agree with the original scan backend."""
-    if isinstance(plan, (AndPlan, OrPlan)):
-        return all(_safe_for_partial(child, compiled) for child in plan.operands)
-    if not isinstance(plan, PredicatePlan):
-        return False
-    predicate = plan.predicate
-    if predicate.op in ("is null", "is not null"):
-        return True
-    info = compiled.fields[predicate.field_name]
-    # The index complements IN (including nulls), whereas Python propagates NULL.
-    if predicate.op == "not in" and info.nullable and compiled.backend != "arrow":
-        return False
-    if info.sem_type == SEM_INT:
-        # The index casts keys to int and searches a signed int64 array.
-        values = predicate.values if predicate.op in ("in", "not in") else (predicate.value,)
-        return all(isinstance(v, int) and -(2**63) <= v < 2**63 for v in values)
-    if info.sem_type == SEM_FLOAT:
-        # NaNs make range searches unreliable. Arrow IN also differs from
-        # index keys on float32 rounding and signed zero.
-        if predicate.op not in ("==", "!="):
-            return False
-        if isinstance(predicate.value, int):
-            # Only push integer literals within the field's exact integer range.
-            bits = 24 if info.dtype == DataType.FLOAT else 53
-            return abs(predicate.value) <= 2**bits
-    return True
-
-
-def _can_subset_hybrid(node: Expr) -> bool:
-    # Hybrid infers dynamic types over the entire segment. Narrowing the batch
-    # can change Arrow coercion or prevent the mixed-type fallback to Python.
-    if isinstance(node, (IsNullOp, TextMatchOp)):
-        return True
-    return isinstance(node, CmpOp) and (
-        (isinstance(node.left, MetaAccess) and isinstance(node.right, StringLit))
-        or (isinstance(node.right, MetaAccess) and isinstance(node.left, StringLit))
-    )
-
-
 def plan_indexed_filter(
     compiled: CompiledExpr, indexed_fields: Iterable[str],
 ) -> IndexedFilterPlan | PartialIndexedFilterPlan | None:
     indexed_fields = set(indexed_fields)
-    full = _plan(compiled.ast, indexed_fields)
-    if full is not None or not isinstance(compiled.ast, And):
+    ast = compiled.ast
+    full = _plan(ast, indexed_fields)
+    if full is not None or compiled.backend != "python":
         return full
-    # Arrow validates integer-to-float casts across the original batch.
-    # Taking only candidates could hide an out-of-range value.
-    if compiled.backend == "arrow" and compiled.has_numeric_promotion:
-        return None
 
-    def conjuncts(node):
-        if isinstance(node, And):
-            for operand in node.operands:
-                yield from conjuncts(operand)
-        else:
-            yield node
-
-    indexed, residual = [], []
-    for node in conjuncts(compiled.ast):
-        plan = _plan(node, indexed_fields)
-        if plan is None or not _safe_for_partial(plan, compiled):
-            residual.append(node)
-        else:
-            indexed.append(plan)
-    if not indexed:
+    # Only split a VARCHAR equality AND a declared JSON path equality.
+    # Both compare strings row by row, without casts or batch type inference.
+    if not isinstance(ast, And) or len(ast.operands) != 2:
         return None
-    rest = residual[0] if len(residual) == 1 else And(tuple(residual), compiled.ast.pos)
-    # Indexed predicates use only schema fields, so the residual keeps the
-    # original backend and can be shared by every segment.
-    return PartialIndexedFilterPlan(
-        indexed[0] if len(indexed) == 1 else AndPlan(tuple(indexed)),
-        replace(compiled, ast=rest),
-        requires_full_batch=compiled.backend == "hybrid" and not all(
-            _can_subset_hybrid(node) for node in residual
-        ),
-    )
+    indexed = None
+    residual = None
+    for clause in ast.operands:
+        if not isinstance(clause, CmpOp) or clause.op != "==":
+            return None
+        ref, literal = clause.left, clause.right
+        if isinstance(ref, StringLit):
+            ref, literal = literal, ref
+        if not isinstance(literal, StringLit):
+            return None
+        if isinstance(ref, FieldRef) and compiled.fields[ref.name].dtype == DataType.VARCHAR:
+            indexed = _plan_cmp(clause, indexed_fields)
+        elif (
+            isinstance(ref, PathAccess)
+            and isinstance(ref.base, FieldRef)
+            and compiled.fields[ref.base.name].dtype == DataType.JSON
+        ):
+            name = ref.base.name
+            residual = replace(compiled, ast=clause, fields={name: compiled.fields[name]})
+        else:
+            return None
+
+    if indexed is None or residual is None:
+        return None
+    return PartialIndexedFilterPlan(indexed, residual)
 
 
 def _plan(node, indexed_fields: set[str]) -> Optional[IndexedFilterPlan]:

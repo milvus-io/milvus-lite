@@ -606,34 +606,39 @@ def test_recovery_cleans_orphan_idx_and_sidx_independently(tmp_path):
         reopened.close()
 
 
-@pytest.mark.parametrize('residual,columns,rows', [
-    ('metadata["file_id"] == "a"', ['metadata'], 2),
-    ('tag == "a"', ['$meta'], 2),
-    ('tag in ["a"]', ['age', '$meta'], 4),  # Keep the original AND for hybrid fallback.
-    ('category like "t%"', ['category'], 2),
-    ('metadata["file_id"] is null', ['metadata'], 2),
+def _query_and_search_ids(collection, expr):
+    rows = collection.query(expr, output_fields=["id"])
+    hits = collection.search([[0, 1]], top_k=4, metric_type="L2", expr=expr)
+    return _ids(rows), _ids(hits[0])
+
+
+@pytest.mark.parametrize("expr,expected_ids,candidates", [
+    ("tenant == 'a' and metadata['file_id'] == 'x'", [3], 2),
+    ("'x' == metadata['file_id'] and 'b' == tenant", [2], 1),
+    ("tenant == 'missing' and metadata['file_id'] == 'x'", [], 0),
 ])
-@pytest.mark.parametrize('age', [20, 100])
-def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, rows, age):
+def test_partial_filter_candidates(tmp_path, monkeypatch, expr, expected_ids, candidates):
     import milvus_lite.search.filter as filters
+
     schema = CollectionSchema(fields=[
-        FieldSchema(name='vec', dtype=DataType.FLOAT_VECTOR, dim=4),
-        FieldSchema(name='id', dtype=DataType.INT64, is_primary=True),
-        FieldSchema(name='age', dtype=DataType.INT64, nullable=True),
-        FieldSchema(name='metadata', dtype=DataType.JSON),
-        FieldSchema(name='category', dtype=DataType.VARCHAR, max_length=64, nullable=True),
-    ], enable_dynamic_field=True)
-    collection = Collection('partial', str(tmp_path), schema)
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="tenant", dtype=DataType.VARCHAR, max_length=64, nullable=True),
+        FieldSchema(name="metadata", dtype=DataType.JSON),
+    ])
+    collection = Collection("partial", str(tmp_path), schema)
     try:
         collection.insert([
-            {'vec': [1, 0, 0, 0], 'id': i, 'age': value, 'metadata': {'file_id': 'a' if i % 2 else None},
-             'category': 'tech' if i % 2 else None, 'tag': 'a'}
-            for i, value in enumerate([10, 30, 40, None])
+            {"id": i, "vec": [i, 1], "tenant": tenant, "metadata": metadata}
+            for i, (tenant, metadata) in enumerate([
+                ("a", {}), ("b", {"file_id": "x"}),
+                ("a", {"file_id": "x"}), (None, {"file_id": "x"}),
+            ], start=1)
         ])
         collection.flush()
-        expr = f'age > {age} and ({residual})'
-        expected = collection.query(expr, output_fields=['id'])
-        collection.create_index('age', {'index_type': 'INVERTED'})
+        expected = (expected_ids, expected_ids)
+        assert _query_and_search_ids(collection, expr) == expected
+        collection.create_index("tenant", {"index_type": "INVERTED"})
         collection.load()
         original = filters.evaluate_mask
         calls = []
@@ -642,20 +647,16 @@ def test_partial_filter_candidates(tmp_path, monkeypatch, residual, columns, row
             calls.append((table.num_rows, table.column_names))
             return original(compiled, table)
 
-        monkeypatch.setattr(filters, 'evaluate_mask', spy)
-        assert collection.query(expr, output_fields=['id']) == expected
-        assert calls == ([(rows, columns)] if age == 20 else [])
+        monkeypatch.setattr(filters, "evaluate_mask", spy)
+        assert _query_and_search_ids(collection, expr) == expected
+        assert calls == ([(candidates, ["metadata"])] * 2 if candidates else [])
     finally:
         collection.close()
 
 
-def _query_and_search_ids(collection, expr):
-    rows = collection.query(expr, output_fields=["id"])
-    hits = collection.search([[0, 1]], top_k=4, metric_type="L2", expr=expr)
-    return _ids(rows), _ids(hits[0])
-
-
 @pytest.mark.parametrize("expr", [
+    "age > 2 and true",
+    "age > 2 and 1 == 1",
     "age < 1.5 and metadata['ok'] == true",
     "age == 1.5 and metadata['ok'] == true",
     "age in [1.5, 2.0] and metadata['ok'] == true",
@@ -668,8 +669,12 @@ def _query_and_search_ids(collection, expr):
     "tenant == 'a' and number in ['5']",
     "tenant == 'a' and array_tag in ['ok']",
     "tenant == 'a' and object_tag not in ['skip']",
+    "tenant == 'b' and large_tag is not null",
+    "tenant == 'b' and large_tag == 'x'",
+    "tenant == 'b' and large_tag != 'x'",
+    "age in [1, 2, 3] and number == 5",
 ])
-def test_partial_filter_query_and_search_match_scan(tmp_path, expr):
+def test_partial_filter_fallback_matches_scan(tmp_path, monkeypatch, expr):
     schema = CollectionSchema(fields=[
         FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
         FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
@@ -679,10 +684,12 @@ def test_partial_filter_query_and_search_match_scan(tmp_path, expr):
     ], enable_dynamic_field=True)
     collection = Collection("partial", str(tmp_path), schema)
     try:
-        # Tenant b affects type inference, but its list/dict must never reach Python IN.
+        # Filtering by tenant before hybrid type inference would change the
+        # types seen by Arrow, including a lone integer outside int64.
         collection.insert([
             {"id": i, "vec": [i, 1], "age": i, "tenant": tenant,
              "metadata": {"ok": True}, "tag": tag, "number": 5,
+             "large_tag": 2**63 if tenant == "b" else "x",
              "array_tag": ["skip"] if tenant == "b" else "ok",
              "object_tag": {"key": "skip"} if tenant == "b" else "ok"}
             for i, (tenant, tag) in enumerate(
@@ -694,7 +701,17 @@ def test_partial_filter_query_and_search_match_scan(tmp_path, expr):
         for field in ("age", "tenant"):
             collection.create_index(field, {"index_type": "INVERTED"})
         collection.load()
+
+        lookups = []
+        original = ScalarInvertedIndex.match
+
+        def spy(index, predicate):
+            lookups.append(predicate)
+            return original(index, predicate)
+
+        monkeypatch.setattr(ScalarInvertedIndex, "match", spy)
         assert _query_and_search_ids(collection, expr) == expected
+        assert not lookups
     finally:
         collection.close()
 
@@ -726,28 +743,5 @@ def test_partial_numeric_filter_matches_scan(tmp_path, dtype, values, expr):
         collection.create_index("score", {"index_type": "INVERTED"})
         collection.load()
         assert _query_and_search_ids(collection, expr) == expected
-    finally:
-        collection.close()
-
-
-@pytest.mark.parametrize('residual', ['true', '1 == 1'])
-def test_partial_filter_constant_residual(tmp_path, residual):
-    schema = CollectionSchema(fields=[
-        FieldSchema(name='vec', dtype=DataType.FLOAT_VECTOR, dim=4),
-        FieldSchema(name='id', dtype=DataType.INT64, is_primary=True),
-        FieldSchema(name='age', dtype=DataType.INT64, nullable=True),
-    ])
-    collection = Collection('partial_const', str(tmp_path), schema)
-    try:
-        collection.insert([
-            {'vec': [1, 0, 0, 0], 'id': i, 'age': value}
-            for i, value in enumerate([10, 30, 40, None])
-        ])
-        collection.flush()
-        expr = f'age > 20 and {residual}'
-        expected = collection.query(expr, output_fields=['id'])
-        collection.create_index('age', {'index_type': 'INVERTED'})
-        collection.load()
-        assert collection.query(expr, output_fields=['id']) == expected
     finally:
         collection.close()
