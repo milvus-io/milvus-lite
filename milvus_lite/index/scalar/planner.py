@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Optional, Tuple
 
 import numpy as np
 
+from milvus_lite.schema.types import DataType
 from milvus_lite.search.filter.ast import (
     And,
     BoolLit,
@@ -18,9 +19,11 @@ from milvus_lite.search.filter.ast import (
     IsNullOp,
     ListLit,
     Or,
+    PathAccess,
     StringLit,
     TimestampLit,
 )
+from milvus_lite.search.filter.semantic import CompiledExpr
 
 
 @dataclass(frozen=True)
@@ -104,8 +107,54 @@ _REVERSE_OP = {
 }
 
 
-def plan_indexed_filter(compiled, indexed_fields: Iterable[str]) -> Optional[IndexedFilterPlan]:
-    return _plan(compiled.ast, set(indexed_fields))
+@dataclass(frozen=True)
+class PartialIndexedFilterPlan:
+    indexed_plan: IndexedFilterPlan
+    residual: CompiledExpr
+
+    @property
+    def required_fields(self) -> frozenset[str]:
+        return self.indexed_plan.required_fields
+
+
+def plan_indexed_filter(
+    compiled: CompiledExpr, indexed_fields: Iterable[str],
+) -> IndexedFilterPlan | PartialIndexedFilterPlan | None:
+    indexed_fields = set(indexed_fields)
+    ast = compiled.ast
+    full = _plan(ast, indexed_fields)
+    if full is not None or compiled.backend != "python":
+        return full
+
+    # Only split a VARCHAR equality AND a declared JSON path equality.
+    # Both compare strings row by row, without casts or batch type inference.
+    if not isinstance(ast, And) or len(ast.operands) != 2:
+        return None
+    indexed = None
+    residual = None
+    for clause in ast.operands:
+        if not isinstance(clause, CmpOp) or clause.op != "==":
+            return None
+        ref, literal = clause.left, clause.right
+        if isinstance(ref, StringLit):
+            ref, literal = literal, ref
+        if not isinstance(literal, StringLit):
+            return None
+        if isinstance(ref, FieldRef) and compiled.fields[ref.name].dtype == DataType.VARCHAR:
+            indexed = _plan_cmp(clause, indexed_fields)
+        elif (
+            isinstance(ref, PathAccess)
+            and isinstance(ref.base, FieldRef)
+            and compiled.fields[ref.base.name].dtype == DataType.JSON
+        ):
+            name = ref.base.name
+            residual = replace(compiled, ast=clause, fields={name: compiled.fields[name]})
+        else:
+            return None
+
+    if indexed is None or residual is None:
+        return None
+    return PartialIndexedFilterPlan(indexed, residual)
 
 
 def _plan(node, indexed_fields: set[str]) -> Optional[IndexedFilterPlan]:

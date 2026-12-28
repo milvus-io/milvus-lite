@@ -110,6 +110,14 @@ def evaluate_python(
     if isinstance(data, pa.RecordBatch):
         data = pa.Table.from_batches([data])
 
+    if data.num_rows == 0:
+        return pa.array([], type=pa.bool_())
+    needed = compiled.referenced_columns
+    selected = [name for name in data.column_names if name in needed]
+    if not selected:
+        return pa.array([bool(_eval_row(compiled.ast, {}))] * data.num_rows, type=pa.bool_())
+    if len(selected) != len(data.column_names):
+        data = data.select(selected)
     rows = data.to_pylist()
     out = [False] * len(rows)
     for i, row in enumerate(rows):
