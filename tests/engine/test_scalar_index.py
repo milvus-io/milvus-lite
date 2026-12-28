@@ -96,13 +96,14 @@ def test_scalar_index_search_matches_scan(tmp_path):
         indexed.close()
 
 
-def test_scalar_index_persistence_and_sidecar(tmp_path):
+@pytest.mark.parametrize("params", [{}, {"index_type": "INVERTED"}])
+def test_scalar_index_persistence_and_sidecar(tmp_path, params):
     data_dir = tmp_path / "data"
     col = Collection("c", str(data_dir), _schema())
     try:
         col.insert(_rows())
         col.flush()
-        col.create_index("age", {"index_type": "INVERTED"})
+        col.create_index("age", params)
         col.load()
         files = os.listdir(data_dir / "partitions" / "_default" / "indexes")
         assert any(f.endswith(".age.inverted.sidx") for f in files)
@@ -112,7 +113,12 @@ def test_scalar_index_persistence_and_sidecar(tmp_path):
     reopened = Collection("c", str(data_dir), _schema())
     try:
         reopened.load()
+        info = reopened.get_index_info("age")
+        assert info["index_type"] == "INVERTED"
+        assert info["metric_type"] == "NONE"
         assert _ids(reopened.query("age >= 25", output_fields=["id"])) == [2, 3, 4]
+        [hits] = reopened.search([[1, 0, 0, 0]], top_k=5, expr="age >= 25")
+        assert {hit["id"] for hit in hits} == {2, 3, 4}
     finally:
         reopened.close()
 
@@ -219,6 +225,7 @@ _ALL_SCALAR_FIELDS = [
     "double_value",
     "string_value",
     "bool_value",
+    "timestamptz_value",
 ]
 
 
@@ -234,6 +241,7 @@ def _all_scalar_schema():
         FieldSchema(name="double_value", dtype=DataType.DOUBLE, nullable=True),
         FieldSchema(name="string_value", dtype=DataType.VARCHAR, nullable=True, max_length=64),
         FieldSchema(name="bool_value", dtype=DataType.BOOL, nullable=True),
+        FieldSchema(name="timestamptz_value", dtype=DataType.TIMESTAMPTZ, nullable=True),
     ])
 
 
@@ -252,17 +260,19 @@ def _all_scalar_rows(count=12):
             "double_value": None if is_null else float(i % 6) + 0.25,
             "string_value": None if is_null else f"str_{i % 4}",
             "bool_value": None if is_null else i % 2 == 0,
+            "timestamptz_value": None if is_null else "2025-01-01T00:00:00Z",
         })
     return rows
 
 
-def test_create_inverted_index_on_all_supported_scalar_fields(tmp_path):
+@pytest.mark.parametrize("params", [{}, {"index_type": "INVERTED"}])
+def test_create_inverted_index_on_all_supported_scalar_fields(tmp_path, params):
     col = Collection("c", str(tmp_path / "data"), _all_scalar_schema())
     try:
         col.insert(_all_scalar_rows())
         col.flush()
         for field_name in _ALL_SCALAR_FIELDS:
-            col.create_index(field_name, {"index_type": "INVERTED"})
+            col.create_index(field_name, params)
             assert col.has_index(field_name)
             info = col.get_index_info(field_name)
             assert info is not None

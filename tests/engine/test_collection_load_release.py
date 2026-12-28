@@ -12,6 +12,8 @@ Milvus-aligned semantics:
     - After release → released
 """
 
+from contextlib import closing
+
 import pytest
 
 from milvus_lite.engine.collection import Collection
@@ -21,7 +23,9 @@ from milvus_lite.exceptions import (
     IndexNotFoundError,
     SchemaValidationError,
 )
+from milvus_lite.index.spec import IndexSpec
 from milvus_lite.schema.types import CollectionSchema, DataType, FieldSchema
+from milvus_lite.storage.manifest import Manifest
 
 
 @pytest.fixture
@@ -126,6 +130,82 @@ def test_create_index_unknown_field_raises(col):
 def test_create_index_non_vector_field_raises(col):
     with pytest.raises(SchemaValidationError, match="vector"):
         col.create_index("title", HNSW_PARAMS)
+
+
+@pytest.mark.parametrize("state", ["empty", "populated", "released"])
+@pytest.mark.parametrize("field,params", [
+    ("vec", {"index_type": "DISKANN", "metric_type": "COSINE"}),
+    ("vec", {"index_type": "IVF_PQ", "metric_type": "L2"}),
+    ("vec", {"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP"}),
+    ("vec", {"index_type": "INVERTED", "metric_type": "COSINE"}),
+    ("vec", {"index_type": "FLAT", "metric_type": "BM25"}),
+    ("vec", {"index_type": "HNSW", "metric_type": "NONE"}),
+    ("vec", {"index_type": "FLAT", "metric_type": "unknown"}),
+    ("vec", {"metric_type": "COSINE"}),
+    ("vec", {"index_type": "FLAT"}),
+    ("title", {"metric_type": "BM25"}),
+    ("title", {"metric_type": "IP"}),
+    ("title", {"index_type": "INVERTED", "metric_type": "L2"}),
+    ("title", {"index_type": "INVERTED", "metric_type": "cosine"}),
+    ("title", {"metric_type": "unknown"}),
+    ("title", {"metric_type": ""}),
+    ("title", {"metric_type": None}),
+])
+def test_invalid_index_leaves_collection_unchanged(col, tmp_path, state, field, params):
+    if state != "empty":
+        col.insert([{"id": 1, "vec": _vec(1), "title": "x"}])
+        col.flush()
+        col._wait_for_bg()
+    if state == "released":
+        # release() needs an existing index. Keep it throughout the retry.
+        col.create_index("id", {"index_type": "INVERTED"})
+        col.release()
+
+    def manifests():
+        return {p.name: p.read_bytes() for p in (tmp_path / "data").glob("manifest.json*")}
+
+    before = col.index_specs_snapshot()
+    on_disk = manifests()
+    with pytest.raises(SchemaValidationError):
+        col.create_index(field, params)
+
+    assert col.index_specs_snapshot() == col._manifest.index_specs == before
+    assert manifests() == on_disk
+    assert col.load_state == ("released" if state == "released" else "loaded")
+    assert not list(tmp_path.rglob(f"*.{field}.*idx"))
+
+    col.create_index(field, BRUTE_PARAMS if field == "vec" else {})
+    col.load()
+    if state != "empty":
+        assert col.search([_vec(1)], top_k=1, expr="title == 'x'")[0][0]["id"] == 1
+
+
+@pytest.mark.parametrize("index_type", [
+    "AUTOINDEX", "FLAT", "BRUTE_FORCE", "HNSW", "HNSW_SQ", "IVF_FLAT", "IVF_SQ8",
+])
+def test_create_supported_dense_index(col, index_type):
+    col.create_index("vec", {"index_type": index_type.lower(), "metric_type": "ip"})
+    assert col.get_index_info("vec")["index_type"] == index_type
+
+
+@pytest.mark.parametrize("legacy,replacement", [
+    (IndexSpec("vec", "DISKANN", "COSINE", {}), BRUTE_PARAMS),
+    (IndexSpec("title", "INVERTED", "BM25", {}), {}),
+])
+def test_legacy_unsupported_index_can_be_described_and_replaced(tmp_path, schema, legacy, replacement):
+    data_dir = str(tmp_path / "data")
+    manifest = Manifest(data_dir)
+    manifest.set_index_spec(legacy)
+    manifest.save()
+
+    with closing(Collection("t", data_dir, schema)) as col:
+        field = legacy.field_name
+        assert col.get_index_info(field) == legacy.to_dict()
+        col.drop_index(field)
+        col.create_index(field, replacement)
+        info = col.get_index_info(field)
+        assert info["index_type"] == replacement.get("index_type", "INVERTED")
+        assert info["metric_type"] == replacement.get("metric_type", "NONE")
 
 
 def test_create_index_passthrough_search_params(col):

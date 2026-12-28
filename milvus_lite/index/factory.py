@@ -7,7 +7,9 @@ Routing rules:
     BRUTE_FORCE → BruteForceIndex (no extra dependency)
     HNSW        → FaissHnswIndex (requires faiss-cpu)
     IVF_FLAT    → FaissIvfFlatIndex (requires faiss-cpu)
-    IVF_SQ8/PQ  → reserved for future phases (NotImplementedError)
+    IVF_SQ8     → FaissIvfSq8Index (requires faiss-cpu)
+    HNSW_SQ     → FaissHnswSqIndex (requires faiss-cpu)
+    IVF_PQ      → reserved for future phases (NotImplementedError)
 
 When faiss-cpu is not installed, requesting an HNSW index raises
 ``IndexBackendUnavailableError`` with a clear "install faiss-cpu" hint.
@@ -44,18 +46,17 @@ except ImportError:
     _FAISS_AVAILABLE = False
 
 
-# Index types that REQUIRE faiss-cpu. BRUTE_FORCE is intentionally NOT
-# in this set — it always works.
-_FAISS_INDEX_TYPES = frozenset({
-    "HNSW", "HNSW_SQ",
-    "IVF_FLAT", "IVF_SQ8", "IVF_PQ",
+# Keep reserved FAISS types recognizable without accepting new specs for them.
+_IMPLEMENTED_FAISS_INDEX_TYPES = frozenset({
+    "HNSW", "HNSW_SQ", "IVF_FLAT", "IVF_SQ8",
 })
-KNOWN_VECTOR_INDEX_TYPES = frozenset({
-    "AUTOINDEX",
-    "BRUTE_FORCE",
-    "FLAT",
-    "SPARSE_INVERTED_INDEX",
-}) | _FAISS_INDEX_TYPES
+_FAISS_INDEX_TYPES = _IMPLEMENTED_FAISS_INDEX_TYPES | {"IVF_PQ"}
+IMPLEMENTED_DENSE_INDEX_TYPES = _IMPLEMENTED_FAISS_INDEX_TYPES | {
+    "AUTOINDEX", "BRUTE_FORCE", "FLAT",
+}
+KNOWN_VECTOR_INDEX_TYPES = (
+    IMPLEMENTED_DENSE_INDEX_TYPES | _FAISS_INDEX_TYPES | {"SPARSE_INVERTED_INDEX"}
+)
 
 
 def is_faiss_available() -> bool:
