@@ -22,6 +22,10 @@ class DatabaseAlreadyExistsError(MilvusLiteError):
     """Database already exists."""
 
 
+class InvalidDatabaseNameError(MilvusLiteError, ValueError):
+    """Database name does not match the Milvus identifier rules."""
+
+
 class DatabaseNotEmptyError(MilvusLiteError):
     """Database cannot be dropped because it contains collections."""
 
