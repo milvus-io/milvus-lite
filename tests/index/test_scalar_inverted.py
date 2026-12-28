@@ -207,9 +207,6 @@ def test_partial_filter_segment_projection(partial_schema, monkeypatch, tenants,
             assert columns == ["metadata"]
             return table.select(columns)
 
-        def take(self, rows):
-            pytest.fail("take() must run after projection")
-
     seg.table = ProjectionSpy()
     seg.scalar_indexes["tenant"] = ScalarInvertedIndex.build(table, "tenant", DataType.VARCHAR)
     original = filters.evaluate_mask
@@ -217,12 +214,49 @@ def test_partial_filter_segment_projection(partial_schema, monkeypatch, tenants,
     def check_projection(residual, projected):
         assert projected.column_names == ["metadata"]
         if projected.num_rows == table.num_rows:
-            assert (projected["metadata"].chunk(0).buffers()[-1].address
+            assert (projected["metadata"].buffers()[-1].address
                     == table["metadata"].chunk(0).buffers()[-1].address)
         return original(residual, projected)
 
     monkeypatch.setattr(filters, "evaluate_mask", check_projection)
     assert evaluate_segment_filter(seg, compiled, plan).tolist() == expected
+
+
+@pytest.mark.parametrize("batch_rows,expected_sizes", [
+    (3, [2, 2, 1]),
+    (2, [1, 1, 2, 1]),
+])
+def test_partial_filter_batches_chunked_json(partial_schema, monkeypatch, batch_rows, expected_sizes):
+    from types import SimpleNamespace
+
+    import milvus_lite.search.filter as filters
+    import milvus_lite.search.indexed_filter as indexed_filter
+
+    monkeypatch.setattr(indexed_filter, "_RESIDUAL_BATCH_ROWS", batch_rows)
+    hit = '{"file_id":"x"}'
+    miss = '{"file_id":"y"}'
+    table = pa.table({
+        "tenant": ["a", "b", "a", "b", None, "a", "a", "b", "a"],
+        "metadata": pa.chunked_array([[hit, hit, miss], [hit, hit], [miss, hit], [miss, hit]]),
+    })
+    index = ScalarInvertedIndex.build(table, "tenant", DataType.VARCHAR)
+    seg = SimpleNamespace(table=table, scalar_indexes={"tenant": index})
+    compiled = compile_filter("tenant == 'a' and metadata['file_id'] == 'x'", partial_schema)
+    plan = plan_indexed_filter(compiled, {"tenant"})
+    original = filters.evaluate_mask
+    expected = original(compiled, table)
+    batches = []
+
+    def check_batch(residual, data):
+        assert data.column_names == ["metadata"]
+        batches.append(data.num_rows)
+        return original(residual, data)
+
+    monkeypatch.setattr(filters, "evaluate_mask", check_batch)
+    actual = indexed_filter.evaluate_segment_filter(seg, compiled, plan)
+    np.testing.assert_array_equal(actual, expected)
+    # Skip the empty selection and split large chunks without coalescing them.
+    assert batches == expected_sizes
 
 
 def test_python_projects_before_materialization():

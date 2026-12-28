@@ -612,14 +612,8 @@ def _query_and_search_ids(collection, expr):
     return _ids(rows), _ids(hits[0])
 
 
-@pytest.mark.parametrize("expr,expected_ids,candidates", [
-    ("tenant == 'a' and metadata['file_id'] == 'x'", [3], 2),
-    ("'x' == metadata['file_id'] and 'b' == tenant", [2], 1),
-    ("tenant == 'missing' and metadata['file_id'] == 'x'", [], 0),
-])
-def test_partial_filter_candidates(tmp_path, monkeypatch, expr, expected_ids, candidates):
-    import milvus_lite.search.filter as filters
-
+@pytest.fixture
+def partial_collection(tmp_path):
     schema = CollectionSchema(fields=[
         FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
         FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
@@ -636,22 +630,58 @@ def test_partial_filter_candidates(tmp_path, monkeypatch, expr, expected_ids, ca
             ], start=1)
         ])
         collection.flush()
-        expected = (expected_ids, expected_ids)
-        assert _query_and_search_ids(collection, expr) == expected
-        collection.create_index("tenant", {"index_type": "INVERTED"})
-        collection.load()
-        original = filters.evaluate_mask
-        calls = []
-
-        def spy(compiled, table):
-            calls.append((table.num_rows, table.column_names))
-            return original(compiled, table)
-
-        monkeypatch.setattr(filters, "evaluate_mask", spy)
-        assert _query_and_search_ids(collection, expr) == expected
-        assert calls == ([(candidates, ["metadata"])] * 2 if candidates else [])
+        yield collection
     finally:
         collection.close()
+
+
+@pytest.mark.parametrize("expr,expected_ids,candidates", [
+    ("tenant == 'a' and metadata['file_id'] == 'x'", [3], 2),
+    ("'x' == metadata['file_id'] and 'b' == tenant", [2], 1),
+    ("tenant == 'missing' and metadata['file_id'] == 'x'", [], 0),
+])
+def test_partial_filter_candidates(partial_collection, monkeypatch, expr, expected_ids, candidates):
+    import milvus_lite.search.filter as filters
+
+    collection = partial_collection
+    expected = (expected_ids, expected_ids)
+    assert _query_and_search_ids(collection, expr) == expected
+    collection.create_index("tenant", {"index_type": "INVERTED"})
+    collection.load()
+    original = filters.evaluate_mask
+    calls = []
+
+    def spy(compiled, table):
+        calls.append((table.num_rows, table.column_names))
+        return original(compiled, table)
+
+    monkeypatch.setattr(filters, "evaluate_mask", spy)
+    assert _query_and_search_ids(collection, expr) == expected
+    assert calls == ([(candidates, ["metadata"])] * 2 if candidates else [])
+
+
+@pytest.mark.parametrize("operation", ["query", "search"])
+def test_partial_filter_release_during_lookup(partial_collection, monkeypatch, operation):
+    from milvus_lite.index.scalar.planner import PredicatePlan
+
+    collection = partial_collection
+    collection.create_index("tenant", {"index_type": "INVERTED"})
+    collection.load()
+    original = PredicatePlan.evaluate
+
+    def release_before_lookup(plan, indexes):
+        # Force release between the availability check and the dictionary lookup.
+        collection.release()
+        return original(plan, indexes)
+
+    monkeypatch.setattr(PredicatePlan, "evaluate", release_before_lookup)
+    expr = "tenant == 'a' and metadata['file_id'] == 'x'"
+    if operation == "query":
+        rows = collection.query(expr, output_fields=["id"])
+    else:
+        rows = collection.search([[0, 1]], top_k=4, metric_type="L2", expr=expr)[0]
+    assert _ids(rows) == [3]
+    assert collection.load_state == "released"
 
 
 @pytest.mark.parametrize("expr", [
