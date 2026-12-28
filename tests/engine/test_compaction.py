@@ -133,6 +133,20 @@ def test_select_target_full_bucket(harness):
     assert target == names
 
 
+def test_select_target_keeps_smaller_files_in_order(harness, monkeypatch):
+    """The four two-row files fit even with a full segment between them."""
+    monkeypatch.setattr("milvus_lite.engine.compaction.MAX_SEGMENT_ROWS", 4)
+    partition_dir, small = _make_files(harness, 4, rows_per_file=2)
+    large = _write_data_file_with_records(
+        harness,
+        [(i, f"pk_{i}", [0.1, 0.2], None) for i in range(8, 12)],
+        seq_min=8, seq_max=11,
+    )
+    files = [small[0], large, *small[1:]]
+    buckets = harness["mgr"]._bucket_files(partition_dir, files)
+    assert CompactionManager._select_target(buckets, len(files), partition_dir) == small
+
+
 def test_select_target_force_compact_total_exceeds_max(harness):
     """No bucket fully fills, but total > MAX_DATA_FILES → take all files."""
     partition_dir, names = _make_files(harness, MAX_DATA_FILES + 1)
