@@ -95,8 +95,12 @@ def assemble_candidates(
     partition_names: Optional[List[str]] = None,
     filter_compiled: Optional["CompiledExpr"] = None,
     indexed_filter_plan: Optional["IndexedFilterPlan"] = None,
+    include_sources: bool = True,
 ) -> Tuple[List[Any], np.ndarray, np.ndarray, List[RecordSource], Optional[np.ndarray]]:
     """Build the unified candidate arrays.
+
+    Pass vector_field=None to skip dense buffers and include_sources=False
+    when only keys, sequences and the predicate mask are needed.
 
     Returns:
         all_pks:        list of pk values (length N total)
@@ -130,7 +134,8 @@ def assemble_candidates(
         if vector_field is not None:
             vec_chunks.append(seg.vectors)
         # Store (segment, row_idx) refs — NO row_to_dict call here
-        rec_source_chunks.append([(seg, i) for i in range(seg.num_rows)])
+        if include_sources:
+            rec_source_chunks.append([(seg, i) for i in range(seg.num_rows)])
         if filter_compiled is not None:
             filter_chunks.append(
                 evaluate_segment_filter(seg, filter_compiled, indexed_filter_plan)
@@ -147,7 +152,8 @@ def assemble_candidates(
         seq_chunks.append(mt_seqs)
         vec_chunks.append(mt_vecs)
         # Store (memtable, (batch_idx, row_idx)) refs
-        rec_source_chunks.append([(memtable, ref) for ref in mt_row_refs])
+        if include_sources:
+            rec_source_chunks.append([(memtable, ref) for ref in mt_row_refs])
         if filter_compiled is not None and mt_table is not None:
             filter_chunks.append(evaluate_mask(filter_compiled, mt_table))
 

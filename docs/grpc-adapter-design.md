@@ -139,8 +139,8 @@ grpc = ["grpcio>=1.50", "protobuf>=4.21"]
 | pymilvus | Milvus RPC | engine API | Notes |
 |---|---|---|---|
 | `create_index(collection, index_params)` | `CreateIndex` | `col.create_index(field, params)` | Translator converts IndexParams' KeyValuePair list to IndexSpec |
-| `drop_index(collection, field_name, index_name)` | `DropIndex` | `col.drop_index(field)` | Resolve the field name or legacy `<field>_idx` alias from a snapshot. An unknown name returns INDEX_NOT_FOUND. |
-| `describe_index(collection, field_name)` | `DescribeIndex` | `col.index_specs_snapshot()` | Resolve and encode the requested indexes from the same snapshot. |
+| `drop_index(collection, field_name, index_name)` | `DropIndex` | `col.drop_index(field)` | Recheck the target after waiting for background work. |
+| `describe_index(collection, field_name)` | `DescribeIndex` | `col.index_description_snapshot()` | Index specs and live row count come from the same snapshot. |
 | `list_indexes(collection)` | `DescribeIndex` (pymilvus wrapper) | `col.list_indexes()` / `DescribeIndex` | Returns field-name index names for pymilvus iterator compatibility |
 | `get_index_state` / `get_index_build_progress` | `GetIndexState` / `GetIndexBuildProgress` | Engine build is synchronous, always returns `Finished` / `100%` | Trivial implementation |
 

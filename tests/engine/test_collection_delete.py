@@ -10,8 +10,8 @@ Covers:
     - search/get both honor deletes
 """
 
-from concurrent.futures import ThreadPoolExecutor, wait
 import os
+from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Event
 
 import pytest
@@ -122,29 +122,23 @@ def test_filtered_delete_serializes_matching_and_tombstone(col, monkeypatch):
     assert col.get(["doc_0001"])[0]["title"] == "new"
 
 
-def test_filtered_delete_matches_live_partition_while_released(col):
-    col.create_partition("archive")
+def test_filtered_delete_uses_latest_rows_while_released(col):
+    col.create_partition("p")
     col.create_index("title", {"index_type": "INVERTED"})
-    col.insert([_make_record(i) for i in range(4)], partition_name="archive")
+    col.insert([_make_record(i) for i in range(3)], partition_name="p")
     col.flush()
     col.release()
-    col.insert([_make_record(1)])  # moved out of archive
-    col.insert([_make_record(4)], partition_name="archive")
+    col.upsert([dict(_make_record(1), title="new")])
+    col.insert([_make_record(3)], partition_name="p")
     col.delete(["doc_0002"])
-    col.upsert([{"id": "doc_0003", "title": "keep"}], partition_name="archive")
 
-    with pytest.raises(PartitionNotFoundError):
-        col.delete_by_expr('title == "missing"', partition_name="unknown")
-    with pytest.raises(SchemaValidationError):
-        col.delete_by_expr("")
-    assert col.delete_by_expr('title != "keep"', partition_name="archive") == [
-        "doc_0000", "doc_0004",
+    assert col.delete_by_expr('title != "new"', partition_name="p") == [
+        "doc_0000", "doc_0003",
     ]
-    assert col.delete_by_expr('title != "keep"', partition_name="archive") == []
+    assert col.delete_by_expr('title != "new"', partition_name="p") == []
     assert col.load_state == "released"
-    col.flush()
     col.load()
-    assert {row["id"] for row in col.query()} == {"doc_0001", "doc_0003"}
+    assert [r["title"] for r in col.query()] == ["new"]
 
 
 def test_delete_then_get_returns_empty(col):

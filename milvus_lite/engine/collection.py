@@ -602,15 +602,12 @@ class Collection:
         """
         if not isinstance(pks, list):
             raise TypeError(f"pks must be a list, got {type(pks).__name__}")
+        if partition_name is not None and not self._manifest.has_partition(partition_name):
+            raise PartitionNotFoundError(partition_name)
         if not pks:
             return 0
 
         target_partition = partition_name if partition_name is not None else ALL_PARTITIONS
-
-        # Validate the explicit partition exists. ALL_PARTITIONS is a
-        # sentinel and is always valid.
-        if partition_name is not None and not self._manifest.has_partition(partition_name):
-            raise PartitionNotFoundError(partition_name)
 
         # Allocate ONE seq for the whole batch.
         seq = self._next_seq
@@ -629,36 +626,40 @@ class Collection:
     def delete_by_expr(
         self, expr: str, partition_name: Optional[str] = None,
     ) -> List[Any]:
-        """Match and delete under one writer lock, even while released.
+        """Match and delete keys as one write, without changing load state.
 
-        A concurrent upsert must not replace a matching row between the
-        filter scan and the tombstone. Return the keys for MutationResult.
+        Keep the writer lock through delete() so an upsert cannot replace a
+        matching row between the scan and the tombstone.
         """
+        from milvus_lite.search.bitmap import build_valid_mask
+
         if not isinstance(expr, str) or not expr.strip():
             raise SchemaValidationError("delete requires a non-empty filter")
         if partition_name is not None and not self._manifest.has_partition(partition_name):
             raise PartitionNotFoundError(partition_name)
-
         compiled = self._compile_filter(expr)
-        # Tombstones are collection-wide. Resolve the newest version first
-        # so a stale row in the requested partition cannot delete a newer
-        # version of the same key in another partition.
-        keys, sources, live = self._matching_rows(
-            self._read_snapshot(), compiled, partition_names=None,
+        segments, delta, mt = self._read_snapshot()
+        pks, seqs, _, sources, matches = assemble_candidates(
+            segments=segments,
+            memtable=mt,
+            vector_field=None,
+            filter_compiled=compiled,
+            indexed_filter_plan=self._indexed_filter_plan(compiled),
+            include_sources=partition_name is not None,
         )
-        pks = []
-        for i in live:
-            if partition_name is not None:
-                source, ref = sources[i]
-                partition = (
-                    source.partition if isinstance(source, Segment)
-                    else source.row_partition(*ref)
-                )
-                if partition != partition_name:
-                    continue
-            pks.append(keys[i])
-        self.delete(pks, partition_name=partition_name)
-        return pks
+        if not matches.any():
+            return []
+        mask = build_valid_mask(pks, seqs, delta, filter_mask=matches, memtable=mt)
+        if partition_name is not None:
+            # Resolve the latest version before restricting the write to a
+            # partition. A stale match must not delete a newer upsert.
+            mt_keys = set(mt.to_search_arrays(None, [partition_name])[0])
+            for i in np.flatnonzero(mask):
+                source, _ = sources[i]
+                mask[i] = pks[i] in mt_keys if source is mt else source.partition == partition_name
+        keys = [pks[i] for i in np.flatnonzero(mask)]
+        self.delete(keys, partition_name=partition_name)
+        return keys
 
     def get(
         self,
@@ -1340,8 +1341,9 @@ class Collection:
         projection_plan = build_projection_plan(
             output_fields, self._schema, api_kind="query"
         )
-        snapshot = self._read_snapshot()
-        seg_snap, delta_snap, mt = snapshot
+        indexed_filter_plan = self._indexed_filter_plan(compiled_filter)
+
+        seg_snap, delta_snap, mt = self._read_snapshot()
 
         from milvus_lite.search.assembler import materialize_record
 
@@ -1363,11 +1365,30 @@ class Collection:
                     for src in page
                 ]
 
-        all_pks, all_rec_sources, live_indices = self._matching_rows(
-            snapshot, compiled_filter, partition_names,
+        all_pks, all_seqs, _all_vectors, all_rec_sources, filter_mask = assemble_candidates(
+            segments=seg_snap,
+            memtable=mt,
+            vector_field=self._vector_name,
+            partition_names=partition_names,
+            filter_compiled=compiled_filter,
+            indexed_filter_plan=indexed_filter_plan,
         )
+
+        if not all_pks:
+            return []
+
+        # Combine bitmap (dedup + tombstone) with filter_mask via build_valid_mask.
+        from milvus_lite.search.bitmap import build_valid_mask
+        # Use the DeltaIndex captured with seg_snap above; bg GC may
+        # mutate the live DeltaIndex after candidate assembly starts.
+        mask = build_valid_mask(
+            all_pks, all_seqs, delta_snap,
+            filter_mask=filter_mask, memtable=mt,
+        )
+
         # Deferred materialization: only materialize records that pass the mask.
         effective_limit = (offset + limit) if limit is not None else None
+        live_indices = np.flatnonzero(mask)
         if order_by_pk:
             live_indices = sorted(
                 live_indices,
@@ -1380,25 +1401,6 @@ class Collection:
             if effective_limit is not None and len(out) >= effective_limit:
                 break
         return out[offset:]
-
-    def _matching_rows(self, snapshot, compiled_filter, partition_names):
-        """Share scalar filtering and visibility between query and delete."""
-        from milvus_lite.search.bitmap import build_valid_mask
-
-        seg_snap, delta_snap, mt = snapshot
-        all_pks, all_seqs, _, all_rec_sources, filter_mask = assemble_candidates(
-            segments=seg_snap,
-            memtable=mt,
-            vector_field=None,
-            partition_names=partition_names,
-            filter_compiled=compiled_filter,
-            indexed_filter_plan=self._indexed_filter_plan(compiled_filter),
-        )
-        mask = build_valid_mask(
-            all_pks, all_seqs, delta_snap,
-            filter_mask=filter_mask, memtable=mt,
-        )
-        return all_pks, all_rec_sources, np.flatnonzero(mask)
 
     def _index_dir(self, partition: str) -> str:
         """Phase 9.4: canonical path for a partition's index sidecar dir.
@@ -1451,10 +1453,9 @@ class Collection:
     def _indexed_filter_plan(self, compiled_filter):
         if compiled_filter is None:
             return None
-        specs = self.index_specs_snapshot()
         indexed_fields = {
             field_name for field_name in compiled_filter.fields
-            if _is_scalar_index_spec(specs.get(field_name))
+            if _is_scalar_index_spec(self._index_specs.get(field_name))
         }
         if not indexed_fields:
             return None
@@ -1700,62 +1701,36 @@ class Collection:
                     if seg.num_rows > 0:
                         self._build_or_load_segment_index(seg, spec)
 
+    def _drop_targets(self, field_name: Optional[str]) -> Tuple[IndexSpec, ...]:
+        """Capture the intended targets while holding the maintenance lock."""
+        self._check_open()
+        if not self._index_specs:
+            raise IndexNotFoundError("no index to drop")
+        if field_name is not None and field_name not in self._index_specs:
+            raise IndexNotFoundError(f"no index on field {field_name!r}")
+        if self._load_state == "loaded":
+            raise SchemaValidationError(
+                "index cannot be dropped on loaded collection; call release() first"
+            )
+        if field_name is None:
+            return tuple(self._index_specs.values())
+        return (self._index_specs[field_name],)
+
     def drop_index(self, field_name: Optional[str] = None) -> None:
-        """Remove the IndexSpec, release in-memory indexes, and delete
-        on-disk index sidecars.
-
-        Args:
-            field_name: optional; if given, must match the existing
-                spec's field_name. None means "drop whatever index is
-                there" (matches Milvus's drop_index without args).
-
-        Raises:
-            IndexNotFoundError: no index has been created
-
-        Phase 9.4: also walks every partition's ``indexes/`` directory
-        and deletes the index sidecars matching the dropped index_type.
-        Other index_type files (if any — currently impossible since we
-        only support one index per Collection) are left alone.
-        """
+        """Drop the specified field's index, or all indexes if omitted."""
         with self._maintenance_lock:
-            self._check_open()
-            if not self._index_specs:
-                raise IndexNotFoundError("no index to drop")
-            if field_name is not None and field_name not in self._index_specs:
-                raise IndexNotFoundError(
-                    f"no index on field {field_name!r}; "
-                    f"indexed fields: {list(self._index_specs.keys())}"
-                )
-            # Milvus semantics: drop_index is blocked when the collection
-            # is loaded. Caller must release() first.
-            if self._load_state == "loaded":
-                raise SchemaValidationError(
-                    "index cannot be dropped on loaded collection; "
-                    "call release() first"
-                )
+            drop_specs = self._drop_targets(field_name)
 
+        # The worker needs the maintenance lock, so release it while waiting.
         self._wait_for_bg()
 
         with self._maintenance_lock:
-            self._check_open()
-            if not self._index_specs:
-                raise IndexNotFoundError("no index to drop")
-            if field_name is not None and field_name not in self._index_specs:
-                raise IndexNotFoundError(
-                    f"no index on field {field_name!r}; "
-                    f"indexed fields: {list(self._index_specs.keys())}"
-                )
-            if self._load_state == "loaded":
-                raise SchemaValidationError(
-                    "index cannot be dropped on loaded collection; "
-                    "call release() first"
-                )
-
-            # Determine which spec(s) to drop
-            if field_name is not None:
-                drop_specs = [self._index_specs[field_name]]
-            else:
-                drop_specs = list(self._index_specs.values())
+            # Even an identically configured replacement is a different index.
+            current = self._drop_targets(field_name)
+            if len(current) != len(drop_specs) or any(
+                old is not new for old, new in zip(drop_specs, current)
+            ):
+                raise IndexNotFoundError("index changed while waiting to drop it")
 
             # Release in-memory indexes for the affected fields.
             for spec in drop_specs:
@@ -1797,13 +1772,27 @@ class Collection:
         with self._maintenance_lock:
             return self._index_specs.copy()
 
+    def index_description_snapshot(self) -> Tuple[Dict[str, IndexSpec], int]:
+        """Capture index metadata and the live row count at the same instant."""
+        with self._maintenance_lock:
+            specs = self._index_specs.copy()
+            if not specs:
+                return specs, 0
+            segments, delta, mt = self._read_snapshot()
+            # The active MemTable can still change while the segments are pinned.
+            frozen_mt = mt.frozen_copy()
+
+        # Keep the full scan outside the maintenance and MemTable locks.
+        return specs, self._num_entities(
+            partition_names=None, snapshot=(segments, delta, frozen_mt),
+        )
+
     def has_index(self, field_name: Optional[str] = None) -> bool:
         """True iff create_index has been called (and not dropped).
         If field_name is given, checks that specific field."""
-        with self._maintenance_lock:
-            if field_name is not None:
-                return field_name in self._index_specs
-            return bool(self._index_specs)
+        if field_name is not None:
+            return field_name in self._index_specs
+        return bool(self._index_specs)
 
     def list_indexes(self) -> List[str]:
         """Return index names for this collection.
@@ -1935,11 +1924,11 @@ class Collection:
             raise PartitionNotFoundError(partition_name)
         return self._num_entities(partition_names=[partition_name])
 
-    def _num_entities(self, partition_names: Optional[List[str]]) -> int:
+    def _num_entities(self, partition_names: Optional[List[str]], *, snapshot=None) -> int:
         pk_chunks: List[List[Any]] = []
         seq_chunks: List[np.ndarray] = []
 
-        seg_snap, delta_snap, mt = self._read_snapshot()
+        seg_snap, delta_snap, mt = snapshot if snapshot is not None else self._read_snapshot()
 
         for seg in seg_snap:
             if partition_names is not None and seg.partition not in partition_names:
@@ -1950,7 +1939,7 @@ class Collection:
             seq_chunks.append(seg.seqs)
 
         mt_pks, mt_seqs, _vecs, _records = mt.to_search_arrays(
-            vector_field=self._vector_name,
+            vector_field=None,
             partition_names=partition_names,
         )
         if mt_pks:

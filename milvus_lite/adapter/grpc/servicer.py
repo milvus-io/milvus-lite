@@ -118,20 +118,6 @@ def _extract_time_fields(pairs) -> str | None:
 _hit_score_for_chain = hit_score_for_chain
 
 
-def _resolve_index_field(request, specs) -> str | None:
-    """Resolve a field name or its legacy <field>_idx alias if known."""
-    if request.field_name:
-        return request.field_name
-    name = request.index_name
-    if not name:
-        return None
-    if name in specs:
-        return name
-    if name.endswith("_idx") and name[:-4] in specs:
-        return name[:-4]
-    return None
-
-
 class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
     """Maps Milvus RPCs onto MilvusLite engine calls.
 
@@ -740,12 +726,16 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
     def DropIndex(self, request, context):
         try:
             col = self._get_collection(request, context)
-            field_name = _resolve_index_field(request, col.index_specs_snapshot())
-            # Only an unnamed request can mean drop all indexes.
-            if request.index_name and field_name is None:
-                raise IndexNotFoundError(
-                    f"no index {request.index_name!r} on collection {col.name!r}"
-                )
+            field_name = request.field_name or None
+            if request.index_name:
+                # Resolve the legacy alias against the immutable schema. A
+                # concurrent drop must never turn a named request into drop-all.
+                name = request.index_name
+                if name.endswith("_idx") and not any(f.name == name for f in col.schema.fields):
+                    name = name[:-4]
+                if field_name is not None and name != field_name:
+                    raise IndexNotFoundError(f"no matching index {request.index_name!r}")
+                field_name = name
             col.drop_index(field_name)
             return common_pb2.Status(**success_status_kwargs())
         except MilvusLiteError as e:
@@ -767,14 +757,27 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
         """
         try:
             col = self._get_collection(request, context)
-            all_specs = col.index_specs_snapshot()
+            all_specs, num_ent = col.index_description_snapshot()
 
             if not all_specs:
                 raise IndexNotFoundError(
                     f"no index on collection {request.collection_name!r}"
                 )
 
-            field_name = _resolve_index_field(request, all_specs)
+            # Resolve field_name: try request.field_name first, then
+            # index_name (pymilvus sends field_name as index_name).
+            field_name = request.field_name
+            if not field_name and request.index_name:
+                # index_name might be the field_name directly, or
+                # "{field_name}_idx" convention
+                idx_name = request.index_name
+                if idx_name in all_specs:
+                    field_name = idx_name
+                elif idx_name.endswith("_idx"):
+                    candidate = idx_name[:-4]
+                    if candidate in all_specs:
+                        field_name = candidate
+
             if field_name:
                 spec = all_specs.get(field_name)
                 if spec is None:
@@ -784,11 +787,8 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                     )
                 specs_to_report = [spec]
             else:
-                # PyMilvus polls custom names after CreateIndex and selects
-                # the field from the list. Lite only persists field names.
                 specs_to_report = list(all_specs.values())
 
-            num_ent = col.num_entities
             descriptions = [
                 milvus_pb2.IndexDescription(
                     index_name=s.field_name,

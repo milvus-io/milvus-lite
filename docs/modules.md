@@ -1786,6 +1786,7 @@ class Collection:
 
         Return the affected keys. The filter must be nonempty. This write
         works on released collections without changing their load state.
+        A missing partition raises PartitionNotFoundError even if no rows match.
         """
 
     # --- Read operations (partition_names: plural List[str]) ---
@@ -1930,6 +1931,9 @@ class Collection:
 
     def index_specs_snapshot(self) -> Dict[str, IndexSpec]:
         """Copy the field-to-spec mapping under the maintenance lock."""
+
+    def index_description_snapshot(self) -> Tuple[Dict[str, IndexSpec], int]:
+        """Pin index specs and row visibility together, then count outside the lock."""
 
     def load(self) -> None:
         """Phase 9.3: State machine released -> loading -> loaded.
@@ -2686,7 +2690,7 @@ def run_server(
 | `HybridSearch` | existing hybrid rerank path | Public Function Chains are unsupported and rejected |
 | `CreateIndex` | `col.create_index(field, params)` | translator: index.py |
 | `DropIndex` | `col.drop_index(field)` | |
-| `DescribeIndex` | `col.index_specs_snapshot()` | |
+| `DescribeIndex` | `col.index_description_snapshot()` | |
 | `LoadCollection` | `col.load()` | |
 | `ReleaseCollection` | `col.release()` | |
 | `GetLoadState` | `col.load_state` enum mapping | |

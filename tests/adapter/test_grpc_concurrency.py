@@ -22,6 +22,20 @@ def stub(grpc_server):
         yield milvus_pb2_grpc.MilvusServiceStub(channel)
 
 
+def test_delete_rejects_missing_partition_before_matching(milvus_client, stub):
+    milvus_client.create_collection("items", dimension=2)
+    milvus_client.insert("items", [{"id": 1, "vector": [1, 0]}])
+
+    for expr in ("id == 1", "id == 2", "id in [1]", "id in []"):
+        request = milvus_pb2.DeleteRequest(
+            collection_name="items", partition_name="typo", expr=expr,
+        )
+        result = stub.Delete(request, timeout=5)
+        assert result.status.code == 200, expr
+        assert result.delete_cnt == 0
+    assert [r["id"] for r in milvus_client.get("items", ids=[1])] == [1]
+
+
 def test_filtered_delete_does_not_publish_or_restore_load_state(
     milvus_client, grpc_server, stub, monkeypatch,
 ):
@@ -57,51 +71,76 @@ def test_filtered_delete_does_not_publish_or_restore_load_state(
     assert col.get([1]) == []
 
 
-def test_named_drop_does_not_fall_back_to_all(milvus_client, stub):
+def test_drop_index_revalidates_after_draining_worker(
+    milvus_client, grpc_server, stub, monkeypatch,
+):
+    _, db = grpc_server
     schema = milvus_client.create_schema()
     schema.add_field("id", DataType.INT64, is_primary=True)
     schema.add_field("vec", DataType.FLOAT_VECTOR, dim=2)
     schema.add_field("tag", DataType.VARCHAR, max_length=16)
-    indexes = milvus_client.prepare_index_params()
-    # PyMilvus polls DescribeIndex with this custom name after creation.
-    indexes.add_index("vec", index_type="FLAT", metric_type="COSINE", index_name="embedding")
-    indexes.add_index("tag", index_type="INVERTED")
-    milvus_client.create_collection("items", schema=schema, index_params=indexes)
-    milvus_client.release_collection("items")
-    request = milvus_pb2.DropIndexRequest(collection_name="items", index_name="missing")
-    assert stub.DropIndex(request, timeout=5).code == 700
-    assert set(milvus_client.list_indexes("items")) == {"vec", "tag"}
-    milvus_client.drop_index("items", "tag")
-    assert milvus_client.list_indexes("items") == ["vec"]
-    milvus_client.drop_index("items", "vec_idx")
-    assert milvus_client.list_indexes("items") == []
+    milvus_client.create_collection("items", schema=schema)
+    col = db.get_collection("items")
+    col.create_index("vec", {"index_type": "FLAT", "metric_type": "COSINE"})
+    col.create_index("tag", {"index_type": "INVERTED"})
+    col.release()
+    waiting, resume = Event(), Event()
+    drain = col._wait_for_bg
+
+    def pause_first():
+        if not waiting.is_set():
+            waiting.set()
+            assert resume.wait(10)
+        drain()
+
+    monkeypatch.setattr(col, "_wait_for_bg", pause_first)
+    request = milvus_pb2.DropIndexRequest(collection_name="items", index_name="tag")
+    delayed = stub.DropIndex.future(request, timeout=15)
+    try:
+        assert waiting.wait(5)
+        col.drop_index("tag")
+        col.create_index("tag", {"index_type": "INVERTED"})
+    finally:
+        resume.set()
+    assert delayed.result(timeout=5).code == 700
+    assert col.list_indexes() == ["tag", "vec"]
 
 
-def test_describe_index_pins_specs_across_drop(milvus_client, grpc_server, stub, monkeypatch):
+def test_describe_index_pins_specs_and_row_count_across_drop(
+    milvus_client, grpc_server, stub, monkeypatch,
+):
     _, db = grpc_server
     milvus_client.create_collection("items", dimension=2)
-    milvus_client.release_collection("items")
     col = db.get_collection("items")
-    snapshot = col.index_specs_snapshot
+    col.insert([{"id": i, "vector": [1, 0]} for i in (1, 2)])
+    col.flush()
+    col.insert([{"id": 2, "vector": [0, 1]}])  # supersedes the flushed row
+    col.delete([1])
+    col.release()
+    count = col._num_entities
     captured, resume = Event(), Event()
 
-    def pause_snapshot():
-        specs = snapshot()
+    def pause_count(*args, **kwargs):
         captured.set()
         assert resume.wait(10)
-        return specs
+        return count(*args, **kwargs)
 
-    monkeypatch.setattr(col, "index_specs_snapshot", pause_snapshot)
+    monkeypatch.setattr(col, "_num_entities", pause_count)
     request = milvus_pb2.DescribeIndexRequest(collection_name="items", index_name="vector")
     description = stub.DescribeIndex.future(request, timeout=15)
     try:
         assert captured.wait(5)
         col.drop_index("vector")
+        # Reinsertion changes both the live keys and the pending tombstones.
+        col.insert([{"id": 1, "vector": [0, 1]}])
     finally:
         resume.set()
     result = description.result(timeout=5)
     assert result.status.code == 0
-    assert [s.field_name for s in result.index_descriptions] == ["vector"]
+    [desc] = result.index_descriptions
+    assert desc.field_name == "vector"
+    assert desc.indexed_rows == desc.total_rows == 1
+    assert col.num_entities == 2
     assert milvus_client.describe_index("items", "vector") is None
 
 

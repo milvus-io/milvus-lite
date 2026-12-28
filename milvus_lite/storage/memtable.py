@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from copy import copy
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -350,11 +351,6 @@ class MemTable:
 
         return pks, seqs_arr, vectors_arr, row_refs, table
 
-    def row_partition(self, batch_idx: int, row_idx: int) -> str:
-        """Read just the partition of a row pinned by to_search_snapshot."""
-        with self._lock:
-            return self._insert_batches[batch_idx].column("_partition")[row_idx].as_py()
-
     def materialize_row(self, batch_idx: int, row_idx: int) -> dict:
         """Materialize a single row dict from batch references.
 
@@ -428,6 +424,16 @@ class MemTable:
             if col_name in result.column_names:
                 result = result.drop(col_name)
         return result
+
+    def frozen_copy(self) -> "MemTable":
+        """Pin live keys and tombstones together, sharing immutable Arrow batches."""
+        with self._lock:
+            snapshot = copy(self)
+            snapshot._lock = threading.RLock()
+            snapshot._insert_batches = self._insert_batches.copy()
+            snapshot._pk_index = self._pk_index.copy()
+            snapshot._delete_index = self._delete_index.copy()
+            return snapshot
 
     def pk_index_snapshot(self) -> Tuple[Tuple[Any, _PkPos], ...]:
         """Return a stable snapshot of the live pk index."""
