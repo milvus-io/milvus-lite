@@ -133,6 +133,34 @@ class TestRerankerUnit:
         assert "A" in ids  # appears in both routes
         assert "B" in ids
 
+    def test_weighted_sparse_routes(self):
+        from milvus_lite.adapter.grpc.reranker import rerank
+
+        first = [[
+            {"id": "B", "distance": 1.0, "entity": {"source": "first"}},
+            {"id": "A", "distance": 2.0},
+            {"id": "C", "distance": 5.0},
+            {"id": "B", "distance": 8.0},
+        ], [{"id": "E", "distance": 3.0}]]
+        second = [[
+            {"id": "D", "distance": 2.0},
+            {"id": "B", "distance": 2.0, "entity": {"source": "second"}},
+        ]]
+
+        # B's last distance in the first route sets the lower score bound.
+        # The constant second route gives full weight to both its IDs.
+        result = rerank("weighted", {"weights": [0.5, 0.5]},
+                        [first, second], limit=4)
+        assert result == [
+            [
+                {"id": "B", "distance": -0.5, "entity": {"source": "first"}},
+                {"id": "A", "distance": -0.5, "entity": {}},
+                {"id": "D", "distance": -0.5, "entity": {}},
+                {"id": "C", "distance": -0.25, "entity": {}},
+            ],
+            [{"id": "E", "distance": -0.5, "entity": {}}],
+        ]
+
     def test_rrf_basic(self):
         from milvus_lite.adapter.grpc.reranker import rerank
         route1 = [[

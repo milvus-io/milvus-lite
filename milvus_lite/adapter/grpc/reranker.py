@@ -14,7 +14,7 @@ final_score descending, then sliced to the requested limit.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
 
 
 def parse_rank_params(kv_pairs) -> dict:
@@ -99,60 +99,35 @@ def _weighted_rerank(
     merged: List[List[dict]] = []
 
     for qi in range(nq):
-        # Collect per-route scores for normalization
-        pk_entity: Dict[Any, dict] = {}  # pk → best entity
-        pk_route_scores: Dict[Any, List[Optional[float]]] = {}
+        pk_entity: Dict[Any, dict] = {}
+        totals: Dict[Any, float] = {}
 
         for route_idx, route_results in enumerate(all_results):
-            hits = route_results[qi] if qi < len(route_results) else []
-            for hit in hits:
+            if qi >= len(route_results) or not route_results[qi]:
+                continue
+
+            # Keep only one route's scores at a time. As before, repeated IDs
+            # use the last score in the route and the first entity seen.
+            scores: Dict[Any, float] = {}
+            for hit in route_results[qi]:
                 pk = hit["id"]
-                dist = hit["distance"]
-                # distance is "smaller = more similar", so score = -distance
-                score = -dist
-
-                if pk not in pk_route_scores:
-                    pk_route_scores[pk] = [None] * len(all_results)
+                if pk not in totals:
+                    totals[pk] = 0.0
                     pk_entity[pk] = hit.get("entity", {})
-                pk_route_scores[pk][route_idx] = score
+                scores[pk] = -hit["distance"]  # smaller distance is better
 
-        if not pk_route_scores:
-            merged.append([])
-            continue
+            low = min(scores.values())
+            span = max(scores.values()) - low
+            for pk, score in scores.items():
+                norm = (score - low) / span if span > 0 else 1.0
+                totals[pk] += weights[route_idx] * norm
 
-        # Per-route min-max normalization
-        num_routes = len(all_results)
-        route_mins = [float("inf")] * num_routes
-        route_maxs = [float("-inf")] * num_routes
-
-        for scores in pk_route_scores.values():
-            for r in range(num_routes):
-                if scores[r] is not None:
-                    route_mins[r] = min(route_mins[r], scores[r])
-                    route_maxs[r] = max(route_maxs[r], scores[r])
-
-        # Compute weighted scores
-        pk_final: List[Tuple[Any, float, dict]] = []
-        for pk, scores in pk_route_scores.items():
-            final = 0.0
-            for r in range(num_routes):
-                if scores[r] is not None:
-                    rng = route_maxs[r] - route_mins[r]
-                    if rng > 0:
-                        norm = (scores[r] - route_mins[r]) / rng
-                    else:
-                        norm = 1.0  # all scores equal → max
-                    final += weights[r] * norm
-            pk_final.append((pk, final, pk_entity[pk]))
-
-        # Sort by final score descending
-        pk_final.sort(key=lambda x: x[1], reverse=True)
-
-        # Apply offset + limit
-        sliced = pk_final[offset: offset + limit]
-
+        # Stable sorting preserves first-seen order for equal scores.
+        ranked = sorted(totals, key=totals.__getitem__, reverse=True)
         hits = []
-        for pk, score, entity in sliced:
+        for pk in ranked[offset: offset + limit]:
+            score = totals[pk]
+            entity = pk_entity[pk]
             hits.append({
                 "id": pk,
                 "distance": -score,  # back to "smaller = better"
