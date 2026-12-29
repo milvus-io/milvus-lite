@@ -15,6 +15,7 @@ Skipped automatically when pymilvus / grpcio is not installed.
 
 import pytest
 from pymilvus import DataType, MilvusClient
+from pymilvus.grpc_gen import milvus_pb2
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +112,28 @@ def test_upsert_overwrites_existing(populated_client):
     rows = populated_client.query("demo", filter="id == 1", output_fields=["title", "score"])
     assert rows[0]["title"] == "OVERWRITTEN"
     assert abs(rows[0]["score"] - 9.99) < 1e-3
+
+
+@pytest.mark.skipif(
+    "write_condition" not in milvus_pb2.UpsertRequest.DESCRIPTOR.fields_by_name,
+    reason="PyMilvus does not expose conditional upserts",
+)
+def test_conditional_upsert_refuses_to_overwrite_a_newer_row(milvus_client):
+    schema = _make_schema()
+    schema.add_field("revision", DataType.INT64)
+    milvus_client.create_collection("demo", schema=schema)
+    milvus_client.insert("demo", [{**_row(1), "title": "Saved invoice", "revision": 3}])
+
+    with pytest.raises(Exception, match="conditional upsert"):
+        milvus_client.upsert(
+            "demo",
+            {"id": 1, "revision": 1, "title": "Stale invoice"},
+            write_condition={"field": "revision", "op": "gt", "on_missing": "skip"},
+        )
+
+    rows = milvus_client.query("demo", filter="id == 1", output_fields=["title", "revision"])
+    assert rows[0]["title"] == "Saved invoice"
+    assert rows[0]["revision"] == 3
 
 
 # ---------------------------------------------------------------------------
