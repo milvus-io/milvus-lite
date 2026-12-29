@@ -17,6 +17,7 @@ from typing import Optional, Tuple
 import numpy as np
 import faiss
 
+from milvus_lite.index import faiss_io
 from milvus_lite.index.protocol import VectorIndex
 
 
@@ -159,11 +160,11 @@ class FaissIvfSq8Index(VectorIndex):
         return float(faiss_dist)
 
     def save(self, path: str) -> None:
-        faiss.write_index(self._index, path)
+        faiss_io.write_index(self._index, path)
 
     @classmethod
     def load(cls, path: str, metric: str, dim: int) -> "FaissIvfSq8Index":
-        index = faiss.read_index(path)
+        index = faiss_io.read_index(path)
         n = int(index.ntotal)
         if index.d != dim:
             raise ValueError(

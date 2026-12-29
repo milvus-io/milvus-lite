@@ -53,6 +53,7 @@ import numpy as np
 # without faiss installed, an ImportError is the right answer.
 import faiss
 
+from milvus_lite.index import faiss_io
 from milvus_lite.index.protocol import VectorIndex
 
 
@@ -228,14 +229,14 @@ class FaissHnswIndex(VectorIndex):
         """Persist via faiss.write_index. The on-disk format is
         FAISS-internal binary; do not assume it's portable across
         FAISS major versions."""
-        faiss.write_index(self._index, path)
+        faiss_io.write_index(self._index, path)
 
     @classmethod
     def load(cls, path: str, metric: str, dim: int) -> "FaissHnswIndex":
         """Reload via faiss.read_index. *metric* and *dim* are
         supplied externally because they're semantic properties of
         the MilvusLite segment, not stored in the FAISS file."""
-        index = faiss.read_index(path)
+        index = faiss_io.read_index(path)
         n = int(index.ntotal)
         if index.d != dim:
             raise ValueError(

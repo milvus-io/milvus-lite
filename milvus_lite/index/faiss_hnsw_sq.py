@@ -17,6 +17,7 @@ from typing import Optional, Tuple
 import numpy as np
 import faiss
 
+from milvus_lite.index import faiss_io
 from milvus_lite.index.faiss_hnsw import _search_filtered_hnsw
 from milvus_lite.index.protocol import VectorIndex
 
@@ -160,11 +161,11 @@ class FaissHnswSqIndex(VectorIndex):
         return float(faiss_dist)
 
     def save(self, path: str) -> None:
-        faiss.write_index(self._index, path)
+        faiss_io.write_index(self._index, path)
 
     @classmethod
     def load(cls, path: str, metric: str, dim: int) -> "FaissHnswSqIndex":
-        index = faiss.read_index(path)
+        index = faiss_io.read_index(path)
         n = int(index.ntotal)
         if index.d != dim:
             raise ValueError(
