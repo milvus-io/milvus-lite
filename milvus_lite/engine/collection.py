@@ -60,7 +60,7 @@ from milvus_lite.exceptions import (
     SchemaValidationError,
 )
 from milvus_lite.index.brute_force import BruteForceIndex
-from milvus_lite.index.factory import KNOWN_VECTOR_INDEX_TYPES
+from milvus_lite.index.factory import IMPLEMENTED_DENSE_INDEX_TYPES, KNOWN_VECTOR_INDEX_TYPES
 from milvus_lite.index.files import index_sidecar_suffix, parse_index_sidecar_name
 from milvus_lite.index.scalar import (
     IMPLEMENTED_SCALAR_INDEX_TYPES,
@@ -84,7 +84,8 @@ from milvus_lite.schema.validation import (
 )
 from milvus_lite.storage.paths import normalize_rel_path, persisted_rel_path
 from milvus_lite.schema.timestamptz import validate_timezone_name
-from milvus_lite.search.assembler import assemble_candidates
+from milvus_lite.search.assembler import assemble_candidates, segment_pk_page
+from milvus_lite.search.distance import SUPPORTED_METRICS
 from milvus_lite.search.executor import execute_search
 from milvus_lite.search.executor_indexed import execute_search_with_index
 from milvus_lite.storage.manifest import Manifest
@@ -107,7 +108,7 @@ def initial_load_state(index_specs: Dict[str, IndexSpec]) -> str:
     return "released" if index_specs else "loaded"
 
 
-def _validate_scalar_index_request(dtype: DataType, index_type: str) -> None:
+def _validate_scalar_index_request(dtype: DataType, index_type: str, metric_type: str) -> None:
     if index_type not in KNOWN_SCALAR_INDEX_TYPES:
         raise SchemaValidationError(
             f"unknown scalar index_type {index_type!r}; supported scalar index_type: INVERTED"
@@ -119,6 +120,10 @@ def _validate_scalar_index_request(dtype: DataType, index_type: str) -> None:
     if dtype not in SUPPORTED_DTYPES_BY_SCALAR_INDEX_TYPE[index_type]:
         raise SchemaValidationError(
             f"field type {dtype.name} does not support scalar index"
+        )
+    if metric_type != "NONE":
+        raise SchemaValidationError(
+            f"scalar index_type {index_type!r} requires metric_type 'NONE', got {metric_type!r}"
         )
 
 
@@ -193,8 +198,7 @@ def _serialized_write(method):
     @wraps(method)
     def locked(self, *args, **kwargs):
         with self._write_lock:
-            if self._bg_closed:
-                raise RuntimeError(f"Collection {self._name!r} is closed")
+            self._check_open()
             return method(self, *args, **kwargs)
 
     return locked
@@ -257,9 +261,10 @@ class Collection:
         ) + 1
 
         wal_dir = os.path.join(data_dir, "wal")
-        # Recovery may leave several WAL pairs, including after repeated restarts.
-        # They remain part of the budget until a successful checkpoint deletes them.
-        self._recovered_wal_bytes = WAL.existing_size_bytes(wal_dir)
+        # Count only WALs eligible for replay, even if checkpoint cleanup failed.
+        self._recovered_wal_bytes = WAL.existing_size_bytes(
+            wal_dir, min_number=self._manifest.active_wal_number,
+        )
         self._wal = WAL(
             wal_dir=wal_dir,
             wal_data_schema=self._wal_data_schema,
@@ -286,6 +291,9 @@ class Collection:
         # cache, and delta_index between the user thread (flush) and
         # the background worker (compaction + index build).
         self._maintenance_lock: threading.RLock = threading.RLock()
+        # Serialize release with individual background index builds without
+        # holding the maintenance lock during a slow build or waiting for one.
+        self._bg_index_lock = threading.Lock()
         # Single-threaded executor for background compaction + index
         # build. Insert returns as soon as data is persisted; heavy
         # work happens off the user thread.
@@ -604,15 +612,12 @@ class Collection:
         """
         if not isinstance(pks, list):
             raise TypeError(f"pks must be a list, got {type(pks).__name__}")
+        if partition_name is not None and not self._manifest.has_partition(partition_name):
+            raise PartitionNotFoundError(partition_name)
         if not pks:
             return 0
 
         target_partition = partition_name if partition_name is not None else ALL_PARTITIONS
-
-        # Validate the explicit partition exists. ALL_PARTITIONS is a
-        # sentinel and is always valid.
-        if partition_name is not None and not self._manifest.has_partition(partition_name):
-            raise PartitionNotFoundError(partition_name)
 
         # Allocate ONE seq for the whole batch.
         seq = self._next_seq
@@ -626,6 +631,45 @@ class Collection:
             self._trigger_flush()
 
         return len(pks)
+
+    @_serialized_write
+    def delete_by_expr(
+        self, expr: str, partition_name: Optional[str] = None,
+    ) -> List[Any]:
+        """Match and delete keys as one write, without changing load state.
+
+        Keep the writer lock through delete() so an upsert cannot replace a
+        matching row between the scan and the tombstone.
+        """
+        from milvus_lite.search.bitmap import build_valid_mask
+
+        if not isinstance(expr, str) or not expr.strip():
+            raise SchemaValidationError("delete requires a non-empty filter")
+        if partition_name is not None and not self._manifest.has_partition(partition_name):
+            raise PartitionNotFoundError(partition_name)
+        compiled = self._compile_filter(expr)
+        segments, delta, mt = self._read_snapshot()
+        pks, seqs, _, sources, matches = assemble_candidates(
+            segments=segments,
+            memtable=mt,
+            vector_field=None,
+            filter_compiled=compiled,
+            indexed_filter_plan=self._indexed_filter_plan(compiled),
+            include_sources=partition_name is not None,
+        )
+        if not matches.any():
+            return []
+        mask = build_valid_mask(pks, seqs, delta, filter_mask=matches, memtable=mt)
+        if partition_name is not None:
+            # Resolve the latest version before restricting the write to a
+            # partition. A stale match must not delete a newer upsert.
+            mt_keys = set(mt.to_search_arrays(None, [partition_name])[0])
+            for i in np.flatnonzero(mask):
+                source, _ = sources[i]
+                mask[i] = pks[i] in mt_keys if source is mt else source.partition == partition_name
+        keys = [pks[i] for i in np.flatnonzero(mask)]
+        self.delete(keys, partition_name=partition_name)
+        return keys
 
     def get(
         self,
@@ -1311,6 +1355,26 @@ class Collection:
 
         seg_snap, delta_snap, mt = self._read_snapshot()
 
+        from milvus_lite.search.assembler import materialize_record
+
+        # Only immutable segments can reuse their PK ordering between
+        # requests. Pending writes (including deletes) need the full mask.
+        if (
+            order_by_pk and limit is not None and limit > 0
+            and offset >= 0 and mt.size() == 0
+        ):
+            page = segment_pk_page(
+                seg_snap, delta_snap, self._pk_name, compiled_filter,
+                partition_names, offset, limit,
+            )
+            if page is not None:
+                return [
+                    project_record(
+                        materialize_record(src), self._schema, projection_plan,
+                    )
+                    for src in page
+                ]
+
         all_pks, all_seqs, _all_vectors, all_rec_sources, filter_mask = assemble_candidates(
             segments=seg_snap,
             memtable=mt,
@@ -1325,7 +1389,6 @@ class Collection:
 
         # Combine bitmap (dedup + tombstone) with filter_mask via build_valid_mask.
         from milvus_lite.search.bitmap import build_valid_mask
-        from milvus_lite.search.assembler import materialize_record
         # Use the DeltaIndex captured with seg_snap above; bg GC may
         # mutate the live DeltaIndex after candidate assembly starts.
         mask = build_valid_mask(
@@ -1562,12 +1625,15 @@ class Collection:
         field_name: str,
         index_params: dict,
     ) -> None:
-        """Persist an IndexSpec on the manifest. Does NOT build any
-        index here — that happens at load() time, mirroring Milvus.
+        """Validate and persist an index without changing the load state.
+
+        Vector fields require index_type and metric_type. Supported scalar
+        fields default to INVERTED and accept only an omitted metric or NONE.
+        When loaded, build indexes for existing segments immediately.
 
         Args:
-            field_name: must be a vector field declared in the schema.
-            index_params: dict containing at minimum::
+            field_name: field declared in the schema.
+            index_params: index configuration, e.g. for a dense vector::
 
                 {
                     "index_type":  "HNSW" | "BRUTE_FORCE" | ...,
@@ -1578,15 +1644,10 @@ class Collection:
 
         Raises:
             IndexAlreadyExistsError: an index already exists
-            SchemaValidationError:   field_name doesn't exist or isn't
-                                     a vector field
-            ValueError:              metric_type / index_type missing or invalid
-
-        Side effect: collection moves to ``released`` state. The user
-        must call ``load()`` to actually build segment indexes and
-        re-enable search.
+            SchemaValidationError: unknown field or incompatible index configuration
         """
         with self._maintenance_lock:
+            self._check_open()
             if field_name in self._index_specs:
                 raise IndexAlreadyExistsError(
                     f"index already exists for field {field_name!r}; "
@@ -1599,30 +1660,41 @@ class Collection:
                 error_message=f"unknown field {field_name!r} for create_index",
             )
 
-            index_type = str(index_params["index_type"]).upper()
-            build_params = dict(index_params.get("params") or {})
-            metric_type = index_params.get("metric_type")
-            if isinstance(metric_type, str):
-                metric_type = metric_type.upper()
             if target.dtype in (DataType.FLOAT_VECTOR, DataType.SPARSE_FLOAT_VECTOR):
-                if metric_type is None:
+                for key in ("index_type", "metric_type"):
+                    if index_params.get(key) is None:
+                        raise SchemaValidationError(
+                            f"create_index missing required {key!r} parameter"
+                        )
+
+            index_type = str(index_params.get("index_type", "INVERTED")).upper()
+            build_params = dict(index_params.get("params") or {})
+            metric_type = index_params.get("metric_type", "NONE")
+            if not isinstance(metric_type, str):
+                raise SchemaValidationError(f"field {field_name!r}: metric_type must be a string")
+            metric_type = metric_type.upper()
+
+            if target.dtype == DataType.FLOAT_VECTOR:
+                if index_type not in IMPLEMENTED_DENSE_INDEX_TYPES:
                     raise SchemaValidationError(
-                        "create_index missing required 'metric_type' parameter"
+                        f"field {field_name!r}: unsupported dense index_type {index_type!r}"
                     )
+                if metric_type not in SUPPORTED_METRICS:
+                    raise SchemaValidationError(
+                        f"field {field_name!r}: unsupported dense metric_type {metric_type!r}"
+                    )
+            elif target.dtype == DataType.SPARSE_FLOAT_VECTOR:
+                self._validate_sparse_index_config(
+                    field_name, index_type, metric_type, build_params,
+                    index_params.get("search_params") or {},
+                )
             else:
                 if index_type in KNOWN_VECTOR_INDEX_TYPES:
                     raise SchemaValidationError(
                         f"field {field_name!r} has type {target.dtype.name}; "
                         f"create_index with index_type {index_type!r} requires a vector field"
                     )
-                _validate_scalar_index_request(target.dtype, index_type)
-                metric_type = metric_type or "NONE"
-
-            if target.dtype == DataType.SPARSE_FLOAT_VECTOR:
-                self._validate_sparse_index_config(
-                    field_name, index_type, metric_type, build_params,
-                    index_params.get("search_params") or {},
-                )
+                _validate_scalar_index_request(target.dtype, index_type, metric_type)
 
             spec = IndexSpec(
                 field_name=field_name,
@@ -1647,60 +1719,36 @@ class Collection:
                     if seg.num_rows > 0:
                         self._build_or_load_segment_index(seg, spec)
 
+    def _drop_targets(self, field_name: Optional[str]) -> Tuple[IndexSpec, ...]:
+        """Capture the intended targets while holding the maintenance lock."""
+        self._check_open()
+        if not self._index_specs:
+            raise IndexNotFoundError("no index to drop")
+        if field_name is not None and field_name not in self._index_specs:
+            raise IndexNotFoundError(f"no index on field {field_name!r}")
+        if self._load_state == "loaded":
+            raise SchemaValidationError(
+                "index cannot be dropped on loaded collection; call release() first"
+            )
+        if field_name is None:
+            return tuple(self._index_specs.values())
+        return (self._index_specs[field_name],)
+
     def drop_index(self, field_name: Optional[str] = None) -> None:
-        """Remove the IndexSpec, release in-memory indexes, and delete
-        on-disk index sidecars.
-
-        Args:
-            field_name: optional; if given, must match the existing
-                spec's field_name. None means "drop whatever index is
-                there" (matches Milvus's drop_index without args).
-
-        Raises:
-            IndexNotFoundError: no index has been created
-
-        Phase 9.4: also walks every partition's ``indexes/`` directory
-        and deletes the index sidecars matching the dropped index_type.
-        Other index_type files (if any — currently impossible since we
-        only support one index per Collection) are left alone.
-        """
+        """Drop the specified field's index, or all indexes if omitted."""
         with self._maintenance_lock:
-            if not self._index_specs:
-                raise IndexNotFoundError("no index to drop")
-            if field_name is not None and field_name not in self._index_specs:
-                raise IndexNotFoundError(
-                    f"no index on field {field_name!r}; "
-                    f"indexed fields: {list(self._index_specs.keys())}"
-                )
-            # Milvus semantics: drop_index is blocked when the collection
-            # is loaded. Caller must release() first.
-            if self._load_state == "loaded":
-                raise SchemaValidationError(
-                    "index cannot be dropped on loaded collection; "
-                    "call release() first"
-                )
+            drop_specs = self._drop_targets(field_name)
 
+        # The worker needs the maintenance lock, so release it while waiting.
         self._wait_for_bg()
 
         with self._maintenance_lock:
-            if not self._index_specs:
-                raise IndexNotFoundError("no index to drop")
-            if field_name is not None and field_name not in self._index_specs:
-                raise IndexNotFoundError(
-                    f"no index on field {field_name!r}; "
-                    f"indexed fields: {list(self._index_specs.keys())}"
-                )
-            if self._load_state == "loaded":
-                raise SchemaValidationError(
-                    "index cannot be dropped on loaded collection; "
-                    "call release() first"
-                )
-
-            # Determine which spec(s) to drop
-            if field_name is not None:
-                drop_specs = [self._index_specs[field_name]]
-            else:
-                drop_specs = list(self._index_specs.values())
+            # Even an identically configured replacement is a different index.
+            current = self._drop_targets(field_name)
+            if len(current) != len(drop_specs) or any(
+                old is not new for old, new in zip(drop_specs, current)
+            ):
+                raise IndexNotFoundError("index changed while waiting to drop it")
 
             # Release in-memory indexes for the affected fields.
             for spec in drop_specs:
@@ -1737,6 +1785,26 @@ class Collection:
             if not self._index_specs:
                 self._load_state = "loaded"
 
+    def index_specs_snapshot(self) -> Dict[str, IndexSpec]:
+        """Pin the frozen specs without exposing the mutable field mapping."""
+        with self._maintenance_lock:
+            return self._index_specs.copy()
+
+    def index_description_snapshot(self) -> Tuple[Dict[str, IndexSpec], int]:
+        """Capture index metadata and the live row count at the same instant."""
+        with self._maintenance_lock:
+            specs = self._index_specs.copy()
+            if not specs:
+                return specs, 0
+            segments, delta, mt = self._read_snapshot()
+            # The active MemTable can still change while the segments are pinned.
+            frozen_mt = mt.frozen_copy()
+
+        # Keep the full scan outside the maintenance and MemTable locks.
+        return specs, self._num_entities(
+            partition_names=None, snapshot=(segments, delta, frozen_mt),
+        )
+
     def has_index(self, field_name: Optional[str] = None) -> bool:
         """True iff create_index has been called (and not dropped).
         If field_name is given, checks that specific field."""
@@ -1751,16 +1819,14 @@ class Collection:
         ``anns_field``, so MilvusLite reports the field name as the
         public index name.
         """
-        return sorted(self._index_specs)
+        return sorted(self.index_specs_snapshot())
 
     def get_index_info(self, field_name: Optional[str] = None) -> Optional[dict]:
         """Return IndexSpec as dict. If field_name is None, returns first."""
-        if field_name is not None:
-            spec = self._index_specs.get(field_name)
-            return spec.to_dict() if spec else None
-        if not self._index_specs:
-            return None
-        return next(iter(self._index_specs.values())).to_dict()
+        specs = self.index_specs_snapshot()
+        spec = (specs.get(field_name) if field_name is not None
+                else next(iter(specs.values()), None))
+        return spec.to_dict() if spec else None
 
     def load(self) -> None:
         """Move to the loaded state. Build or load a VectorIndex per
@@ -1778,6 +1844,7 @@ class Collection:
         machine rolled back to released.
         """
         with self._maintenance_lock:
+            self._check_open()
             if self._load_state == "loaded":
                 return
             self._load_state = "loading"
@@ -1804,7 +1871,7 @@ class Collection:
         No-op if there's no IndexSpec (such collections never enter
         the released state — see Collection.__init__ for the rationale).
         """
-        with self._maintenance_lock:
+        with self._bg_index_lock, self._maintenance_lock:
             for seg in self._segment_cache.values():
                 seg.release_index()
             if not self._index_specs:
@@ -1875,11 +1942,11 @@ class Collection:
             raise PartitionNotFoundError(partition_name)
         return self._num_entities(partition_names=[partition_name])
 
-    def _num_entities(self, partition_names: Optional[List[str]]) -> int:
+    def _num_entities(self, partition_names: Optional[List[str]], *, snapshot=None) -> int:
         pk_chunks: List[List[Any]] = []
         seq_chunks: List[np.ndarray] = []
 
-        seg_snap, delta_snap, mt = self._read_snapshot()
+        seg_snap, delta_snap, mt = snapshot if snapshot is not None else self._read_snapshot()
 
         for seg in seg_snap:
             if partition_names is not None and seg.partition not in partition_names:
@@ -1890,7 +1957,7 @@ class Collection:
             seq_chunks.append(seg.seqs)
 
         mt_pks, mt_seqs, _vecs, _records = mt.to_search_arrays(
-            vector_field=self._vector_name,
+            vector_field=None,
             partition_names=partition_names,
         )
         if mt_pks:
@@ -1941,7 +2008,7 @@ class Collection:
             "num_entities": self.num_entities,
             "load_state": self._load_state,
             "index_specs": {
-                k: v.to_dict() for k, v in self._index_specs.items()
+                k: v.to_dict() for k, v in self.index_specs_snapshot().items()
             },
         }
 
@@ -1972,10 +2039,10 @@ class Collection:
         compaction + index build are offloaded to the background worker.
 
         Synchronous (user thread blocks):
-            1. Freeze MemTable + WAL, swap in fresh ones
+            1. Freeze MemTable + WAL and prepare replacements
             2. Write data/delta parquet files
             3. Atomic manifest commit
-            4. Refresh segment cache for newly flushed segments
+            4. Publish the rotation and refresh the segment cache
             5. Build index for newly flushed segments (fast, small segments)
 
         Asynchronous (background thread):
@@ -2004,19 +2071,28 @@ class Collection:
         # (even for small newly-flushed segments) is deferred to the bg
         # worker so insert latency is bounded by parquet/manifest IO only.
         with self._maintenance_lock:
-            # Publish the rotation and the refreshed segments together to readers.
-            self._memtable, self._wal = new_memtable, new_wal
-            execute_flush(
-                frozen_memtable=frozen_memtable,
-                frozen_wal=frozen_wal,
-                data_dir=self._data_dir,
-                schema=self._schema,
-                manifest=self._manifest,
-                delta_index=self._delta_index,
-                new_wal_number=new_wal_number,
-            )
-            self._recovered_wal_bytes = 0
-            self._refresh_segment_cache()
+            version = self._manifest.version
+            try:
+                execute_flush(
+                    frozen_memtable=frozen_memtable,
+                    frozen_wal=frozen_wal,
+                    data_dir=self._data_dir,
+                    schema=self._schema,
+                    manifest=self._manifest,
+                    delta_index=self._delta_index,
+                    new_wal_number=new_wal_number,
+                )
+            finally:
+                # Keep pending writes in the same WAL until manifest replacement.
+                # A later cleanup failure must not roll back a committed flush.
+                if self._manifest.version != version and not self._manifest.needs_recovery:
+                    try:
+                        frozen_wal.close()
+                    except Exception:
+                        logger.exception("Failed to close committed WAL for %r", self._name)
+                    self._memtable, self._wal = new_memtable, new_wal
+                    self._recovered_wal_bytes = 0
+                    self._refresh_segment_cache()
 
         # ── Steps 5-7: async compaction + index build
         self._schedule_bg_maintenance()
@@ -2058,6 +2134,8 @@ class Collection:
         try:
             # Phase A: compaction (manifest + cache mutation) — under lock.
             with self._maintenance_lock:
+                if self._manifest.needs_recovery:
+                    return
                 for partition in self._manifest.list_partitions():
                     self._compaction_mgr.maybe_compact(
                         partition, self._manifest, self._delta_index
@@ -2094,13 +2172,12 @@ class Collection:
 
         Returns number of indexes built/loaded.
         """
-        if self._load_state != "loaded" or not self._index_specs:
-            return 0
-        # Snapshot both collections — bg index build runs without the
-        # maintenance lock, so the main thread may concurrently add
-        # new segments to _segment_cache or touch _index_specs.
-        specs = tuple(self._index_specs.values())
-        segs = self._segments_snapshot()
+        # Pin the specs and segments together, then build outside the lock.
+        with self._maintenance_lock:
+            if self._load_state != "loaded" or not self._index_specs:
+                return 0
+            specs = tuple(self._index_specs.values())
+            segs = self._segments_snapshot()
         built = 0
         for spec in specs:
             for seg in segs:
@@ -2112,8 +2189,12 @@ class Collection:
                     else spec.field_name in seg.indexes
                 )
                 if not has_index:
-                    self._build_or_load_segment_index(seg, spec)
-                    built += 1
+                    with self._bg_index_lock:
+                        # release() may have cleared the indexes since the snapshot.
+                        if self._load_state != "loaded":
+                            return built
+                        self._build_or_load_segment_index(seg, spec)
+                        built += 1
         return built
 
     def _cleanup_orphan_index_files(self) -> None:
@@ -2319,6 +2400,11 @@ class Collection:
 
     # ── lifecycle ───────────────────────────────────────────────
 
+    def _check_open(self) -> None:
+        if self._bg_closed:
+            raise RuntimeError(f"Collection {self._name!r} is closed")
+        self._manifest.check_writable()
+
     def close(self) -> None:
         """Flush any pending state and shut down the WAL.
 
@@ -2326,14 +2412,36 @@ class Collection:
         in-flight background compaction/index tasks, then shuts down
         the background executor.
         """
-        with self._write_lock:
-            if not self._bg_closed:
-                self.flush()
-                self._wal.close_and_delete()
-                self._bg_closed = True
-
-        # Concurrent close callers must all wait for the worker to finish.
-        self._bg_executor.shutdown(wait=True)
+        # Invalidate this writer even on flush failure, and join the worker
+        # outside the write lock without shutting it down if interrupted first.
+        should_shutdown = False
+        try:
+            with self._write_lock:
+                if self._bg_closed:
+                    should_shutdown = True
+                    return
+                # Flush can replace the active WAL before the manifest commits.
+                pending_wal = self._wal
+                try:
+                    if self._manifest.needs_recovery:
+                        pending_wal.close()
+                        return
+                    self.flush()
+                    self._wal.close_and_delete()
+                except BaseException:
+                    try:
+                        pending_wal.close()
+                    except Exception:
+                        logger.exception("Failed to close pending WAL for %r", self._name)
+                    raise
+                finally:
+                    # Synchronize invalidation with in-flight manifest updates.
+                    with self._maintenance_lock:
+                        self._bg_closed = True
+                    should_shutdown = True
+        finally:
+            if should_shutdown:
+                self._bg_executor.shutdown(wait=True)
 
     # ── introspection ───────────────────────────────────────────
 

@@ -89,6 +89,43 @@ def test_create_index_unknown_collection_raises(milvus_client):
         milvus_client.create_index("ghost", _hnsw_params(milvus_client))
 
 
+def test_create_index_distinguishes_omitted_and_empty_type():
+    from pymilvus.grpc_gen import common_pb2
+
+    from milvus_lite.adapter.grpc.translators.index import kv_pairs_to_index_params_dict
+    from milvus_lite.exceptions import SchemaValidationError
+
+    assert "index_type" not in kv_pairs_to_index_params_dict([])
+    with pytest.raises(SchemaValidationError, match="index_type"):
+        kv_pairs_to_index_params_dict([common_pb2.KeyValuePair(key="index_type", value="")])
+
+
+@pytest.mark.parametrize("field,params,reason", [
+    ("vec", {"index_type": "DISKANN", "metric_type": "COSINE"}, "DISKANN"),
+    ("vec", {"index_type": "FLAT", "metric_type": "BM25"}, "BM25"),
+    ("vec", {}, "index_type"),
+    ("sparse", {"metric_type": "IP"}, "index_type"),
+    ("metadata", {}, "JSON"),
+    ("title", {"index_type": "BITMAP"}, "BITMAP"),
+    ("title", {"metric_type": "BM25"}, "BM25"),
+    ("title", {"metric_type": "BAD"}, "BAD"),
+    ("title", {"index_type": "INVERTED", "metric_type": "IP"}, "IP"),
+])
+def test_create_index_rejects_invalid_field_params(milvus_client, field, params, reason):
+    from pymilvus.exceptions import MilvusException
+
+    schema = _make_schema()
+    schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
+    schema.add_field("metadata", DataType.JSON)
+    milvus_client.create_collection("demo", schema=schema)
+    idx = milvus_client.prepare_index_params()
+    idx.add_index(field_name=field, **params)
+    with pytest.raises(MilvusException, match=reason) as error:
+        milvus_client.create_index("demo", idx)
+    assert error.value.code == 6
+    assert milvus_client.describe_index("demo", field) is None
+
+
 def test_create_index_metric_round_trip(populated):
     desc = populated.describe_index("demo", "vec")
     assert desc["metric_type"] == "COSINE"
@@ -193,7 +230,13 @@ def test_describe_index_empty_when_no_index(milvus_client):
     assert desc is None
 
 
-def test_create_scalar_inverted_index_query_and_search(milvus_client):
+@pytest.mark.parametrize("params", [
+    {},
+    {"index_type": "INVERTED"},
+    {"metric_type": "none"},
+    {"index_type": "INVERTED", "metric_type": "NONE"},
+])
+def test_create_scalar_inverted_index_query_and_search(milvus_client, params):
     milvus_client.create_collection("demo", schema=_make_scalar_schema())
     rows = [
         {
@@ -209,8 +252,8 @@ def test_create_scalar_inverted_index_query_and_search(milvus_client):
     milvus_client.flush("demo")
 
     idx = milvus_client.prepare_index_params()
-    idx.add_index(field_name="age", index_type="INVERTED")
-    idx.add_index(field_name="category", index_type="INVERTED")
+    idx.add_index(field_name="age", **params)
+    idx.add_index(field_name="category", **params)
     milvus_client.create_index("demo", idx)
 
     age_desc = milvus_client.describe_index("demo", "age")

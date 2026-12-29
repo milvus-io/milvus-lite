@@ -11,6 +11,8 @@ Covers:
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Event
 
 import pytest
 
@@ -88,6 +90,55 @@ def test_delete_unknown_pk_no_error(col):
     assert n == 1
     # No insert ever happened, so no record either way.
     assert col.get(["ghost"]) == []
+
+
+def test_filtered_delete_serializes_matching_and_tombstone(col, monkeypatch):
+    """Replacing the matched row cannot slip between the scan and delete."""
+    col.insert([_make_record(1)])
+    matched, resume, started = Event(), Event(), Event()
+    delete = col.delete
+
+    def pause_delete(*args, **kwargs):
+        matched.set()
+        assert resume.wait(10)
+        return delete(*args, **kwargs)
+
+    def replace():
+        started.set()
+        return col.upsert([{"id": "doc_0001", "title": "new", "vec": [1, 0, 0, 0]}])
+
+    monkeypatch.setattr(col, "delete", pause_delete)
+    with ThreadPoolExecutor(2) as pool:
+        deletion = pool.submit(col.delete_by_expr, 'title == "t1"')
+        try:
+            assert matched.wait(5)
+            update = pool.submit(replace)
+            assert started.wait(5)
+            assert not wait([update], timeout=0.2).done
+        finally:
+            resume.set()
+        assert deletion.result(timeout=5) == ["doc_0001"]
+        assert update.result(timeout=5) == ["doc_0001"]
+    assert col.get(["doc_0001"])[0]["title"] == "new"
+
+
+def test_filtered_delete_uses_latest_rows_while_released(col):
+    col.create_partition("p")
+    col.create_index("title", {"index_type": "INVERTED"})
+    col.insert([_make_record(i) for i in range(3)], partition_name="p")
+    col.flush()
+    col.release()
+    col.upsert([dict(_make_record(1), title="new")])
+    col.insert([_make_record(3)], partition_name="p")
+    col.delete(["doc_0002"])
+
+    assert col.delete_by_expr('title != "new"', partition_name="p") == [
+        "doc_0000", "doc_0003",
+    ]
+    assert col.delete_by_expr('title != "new"', partition_name="p") == []
+    assert col.load_state == "released"
+    col.load()
+    assert [r["title"] for r in col.query()] == ["new"]
 
 
 def test_delete_then_get_returns_empty(col):

@@ -65,6 +65,7 @@ class Manifest:
 
     def __init__(self, data_dir: str) -> None:
         self._data_dir = data_dir
+        self.needs_recovery = False
         # Persistent state.
         self._version: int = 0
         self._current_seq: int = 0
@@ -79,6 +80,38 @@ class Manifest:
         self._index_specs: Dict[str, "IndexSpec"] = {}
 
     # ── persistence ─────────────────────────────────────────────
+
+    def check_writable(self) -> None:
+        if self.needs_recovery:
+            raise RuntimeError("Manifest requires recovery; reopen the database")
+
+    def commit_flush(
+        self, data_files: List[tuple[str, str]], delta_files: List[tuple[str, str]],
+        max_seq: int, new_wal_number: int,
+    ) -> None:
+        """Append a checkpoint under the collection's maintenance lock."""
+        version, seq, wal = self.version, self.current_seq, self.active_wal_number
+        # Only the lists for affected partitions can grow during a flush.
+        touched = {p for p, _ in data_files} | {p for p, _ in delta_files}
+        lengths = [
+            (refs, len(refs))
+            for p in touched
+            for refs in self._partitions.get(p, {}).values()
+        ]
+        try:
+            for partition, rel in data_files:
+                self.add_data_file(partition, rel)
+            for partition, rel in delta_files:
+                self.add_delta_file(partition, rel)
+            if max_seq >= 0:
+                self.current_seq = max_seq
+            self.active_wal_number = new_wal_number
+            self.save()
+        finally:
+            if self.version == version:
+                self._current_seq, self._active_wal_number = seq, wal
+                for refs, length in lengths:
+                    del refs[length:]
 
     def save(self) -> None:
         """Atomically write manifest.json. Bumps version by 1.
@@ -97,6 +130,7 @@ class Manifest:
               the replace because the .tmp is already durable. Losing the
               backup is better than failing the entire save.
         """
+        self.check_writable()
         os.makedirs(self._data_dir, exist_ok=True)
 
         new_version = self._version + 1
@@ -108,6 +142,7 @@ class Manifest:
         prev_path = os.path.join(self._data_dir, MANIFEST_PREV_FILENAME)
         tmp_path = os.path.join(self._data_dir, MANIFEST_TMP_FILENAME)
 
+        replacing = False
         try:
             # 1. dump tmp + fsync
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -123,22 +158,33 @@ class Manifest:
                 except OSError as e:
                     logger.warning("manifest: failed to create .prev backup: %s", e)
 
-            # 3. atomic replacement — this is the commit point
+            # 3-4. Keep replacement and version publication in the same guard.
+            replacing = True
             os.replace(tmp_path, target_path)
+            self._version = new_version
         except BaseException:
-            # Clean up orphaned .tmp on any failure before commit point.
+            # If the temp file still exists, replacement did not happen.
             try:
                 os.remove(tmp_path)
             except OSError:
-                pass
+                if replacing and self._version != new_version:
+                    self._resolve_replace(target_path, payload)
             raise
-
-        # 4. Version bump only after the commit point succeeds.
-        self._version = new_version
 
         # 5. Do not allow callers to delete recovery files after an I/O
         # failure, even though the rename has already become visible.
         fsync_directory(self._data_dir)
+
+    def _resolve_replace(self, path: str, payload: dict) -> None:
+        """An interrupted rename may have committed. Never fall back to .prev."""
+        self.needs_recovery = True
+        try:
+            with open(path, encoding="utf-8") as f:
+                if json.load(f) == payload:
+                    self._version = payload["version"]
+                    self.needs_recovery = False
+        except (OSError, ValueError):
+            pass  # Keep writes disabled and propagate the original exception.
 
     @classmethod
     def load(cls, data_dir: str) -> "Manifest":

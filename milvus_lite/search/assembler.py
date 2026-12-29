@@ -11,6 +11,9 @@ agnostic.
 
 from __future__ import annotations
 
+from heapq import merge
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -18,12 +21,71 @@ import numpy as np
 if TYPE_CHECKING:
     from milvus_lite.index.scalar import IndexedFilterPlan
     from milvus_lite.search.filter.semantic import CompiledExpr
+    from milvus_lite.storage.delta_index import DeltaIndex
     from milvus_lite.storage.memtable import MemTable
     from milvus_lite.storage.segment import Segment
 
 
 """Record source for deferred materialization."""
 RecordSource = Tuple[Any, int]  # (segment_or_memtable, row_index)
+
+
+def segment_pk_page(
+    segments: Iterable["Segment"],
+    delta_index: "DeltaIndex",
+    pk_name: str,
+    filter_compiled: Optional["CompiledExpr"],
+    partition_names: Optional[List[str]],
+    offset: int,
+    limit: int,
+) -> Optional[List[RecordSource]]:
+    """Return one ordered page, or None for filters requiring a full scan."""
+    from milvus_lite.search.filter.ast import CmpOp, FieldRef, IntLit, StringLit
+
+    # Unfiltered query_iterator sends an empty expression on the first
+    # request, then exactly pk > last_pk. Never drop a residual predicate.
+    after = None
+    if filter_compiled is not None:
+        expr = filter_compiled.ast
+        if not (
+            isinstance(expr, CmpOp) and expr.op == ">"
+            and isinstance(expr.left, FieldRef) and expr.left.name == pk_name
+            and isinstance(expr.right, (IntLit, StringLit))
+        ):
+            return None
+        after = expr.right.value
+        if isinstance(after, int) and not -(1 << 63) <= after < (1 << 63):
+            return None  # preserve Arrow's out-of-range error
+
+    def candidates(seg):
+        for pk in seg.iter_pks_after(after):
+            row = seg.pk_to_row[pk]
+            yield pk, int(seg.seqs[row]), seg, row
+
+    partitions = set(partition_names) if partition_names else None
+    streams = []
+    for seg in segments:
+        if partitions is not None and seg.partition not in partitions:
+            continue
+        if len(seg.pk_to_row) != seg.num_rows:
+            return None  # Multiple versions within one segment need the full mask.
+        streams.append(candidates(seg))
+
+    page = []
+    # Match build_valid_mask: resolve updates before applying tombstones
+    # and only count live rows toward the requested offset and limit.
+    by_pk, by_seq = itemgetter(0), itemgetter(1)
+    for pk, versions in groupby(merge(*streams, key=by_pk), key=by_pk):
+        _, seq, seg, row = max(versions, key=by_seq)
+        if delta_index.is_deleted(pk, seq):
+            continue
+        if offset:
+            offset -= 1
+            continue
+        page.append((seg, row))
+        if len(page) == limit:
+            break
+    return page
 
 
 def assemble_candidates(
@@ -33,8 +95,12 @@ def assemble_candidates(
     partition_names: Optional[List[str]] = None,
     filter_compiled: Optional["CompiledExpr"] = None,
     indexed_filter_plan: Optional["IndexedFilterPlan"] = None,
+    include_sources: bool = True,
 ) -> Tuple[List[Any], np.ndarray, np.ndarray, List[RecordSource], Optional[np.ndarray]]:
     """Build the unified candidate arrays.
+
+    Pass vector_field=None to skip dense buffers and include_sources=False
+    when only keys, sequences and the predicate mask are needed.
 
     Returns:
         all_pks:        list of pk values (length N total)
@@ -65,9 +131,11 @@ def assemble_candidates(
             continue
         pk_chunks.append(list(seg.pks))
         seq_chunks.append(seg.seqs)
-        vec_chunks.append(seg.vectors)
+        if vector_field is not None:
+            vec_chunks.append(seg.vectors)
         # Store (segment, row_idx) refs — NO row_to_dict call here
-        rec_source_chunks.append([(seg, i) for i in range(seg.num_rows)])
+        if include_sources:
+            rec_source_chunks.append([(seg, i) for i in range(seg.num_rows)])
         if filter_compiled is not None:
             filter_chunks.append(
                 evaluate_segment_filter(seg, filter_compiled, indexed_filter_plan)
@@ -84,7 +152,8 @@ def assemble_candidates(
         seq_chunks.append(mt_seqs)
         vec_chunks.append(mt_vecs)
         # Store (memtable, (batch_idx, row_idx)) refs
-        rec_source_chunks.append([(memtable, ref) for ref in mt_row_refs])
+        if include_sources:
+            rec_source_chunks.append([(memtable, ref) for ref in mt_row_refs])
         if filter_compiled is not None and mt_table is not None:
             filter_chunks.append(evaluate_mask(filter_compiled, mt_table))
 
