@@ -329,3 +329,21 @@ def test_search_iterator(milvus_client):
     assert len(all_ids) <= 15
 
     milvus_client.drop_collection("si_basic")
+
+
+def test_iterators_get_server_timestamps(milvus_client, caplog):
+    """Issue #402: AllocTimestamp was unimplemented and session_ts stayed 0."""
+    _setup_collection(milvus_client, "iter_ts")
+    assert milvus_client._get_connection().alloc_timestamp() > 0
+
+    for it in (
+        milvus_client.query_iterator("iter_ts", batch_size=5),
+        milvus_client.search_iterator(
+            "iter_ts", data=[[1.0, 2.0, 3.0, 4.0]], batch_size=5, limit=10,
+        ),
+    ):
+        while it.next():
+            pass
+        it.close()
+
+    assert "mvccTs" not in caplog.text
