@@ -316,11 +316,6 @@ class Collection:
         # ── 8. auto_id support (Phase 15) ──────────────────────────
         pk_field = get_primary_field(schema)
         self._auto_id: bool = pk_field.auto_id
-        # _next_auto_id tracks the next ID to assign. We initialize it
-        # from the manifest's current_seq to ensure monotonic growth
-        # across restarts. This is safe because _seq is always >= any
-        # previously assigned auto_id.
-        self._next_auto_id: int = self._next_seq
 
         # ── 9. Function chain + search-time helpers ─────────────────
         from milvus_lite.function.builder import build_ingestion_chain
@@ -398,13 +393,15 @@ class Collection:
         # Ingestion and validation replace top-level fields. Copy each record
         # to isolate those writes while reusing read-only vectors/JSON/arrays.
         # Mutable schema defaults are still copied by validate_record().
-        if self._bm25_analyzers:
+        if self._bm25_analyzers or self._auto_id:
             records = [dict(record) for record in records]
 
         # 1. auto-generate primary key IDs if auto_id is enabled
         if self._auto_id:
-            id_start = self._next_auto_id
-            self._next_auto_id += len(records)
+            # Take the IDs from the seq range this insert is about to use. Only
+            # _next_seq is restored on reopen, so a separate counter that ran
+            # ahead of it (rejected inserts) would hand out stored IDs again.
+            id_start = self._next_seq
             for i, r in enumerate(records):
                 if self._pk_name not in r or r[self._pk_name] is None:
                     r[self._pk_name] = id_start + i
