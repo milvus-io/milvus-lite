@@ -38,18 +38,17 @@ def kv_pairs_to_index_params_dict(extra_params: Iterable) -> dict:
     Returns:
         ``{"index_type": ..., "metric_type": ..., "params": {...},
             "search_params": {...}}``  — the index_params shape
-        Collection.create_index consumes.
+        Collection.create_index consumes. Omitted index_type and
+        metric_type are resolved against the field schema by the engine.
 
     Raises:
-        SchemaValidationError: required keys are missing or malformed
+        SchemaValidationError: an explicit index_type is empty
     """
     kv: dict[str, str] = {p.key: p.value for p in extra_params}
 
-    index_type = kv.get("index_type")
-    if not index_type:
-        raise SchemaValidationError(
-            "create_index missing required 'index_type' parameter"
-        )
+    index_type = kv.get("index_type", "")
+    if "index_type" in kv and not index_type:
+        raise SchemaValidationError("create_index 'index_type' must not be empty")
 
     # `params` is a JSON-encoded string in the wire format. pymilvus
     # uses utils.dumps which is plain json.dumps for dicts.
@@ -76,10 +75,11 @@ def kv_pairs_to_index_params_dict(extra_params: Iterable) -> dict:
         search_params = {}
 
     out = {
-        "index_type": index_type,
         "params": build_params,
         "search_params": search_params,
     }
+    if index_type:
+        out["index_type"] = index_type
     if "metric_type" in kv:
         out["metric_type"] = kv["metric_type"]
     return out

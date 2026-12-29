@@ -60,7 +60,7 @@ from milvus_lite.exceptions import (
     SchemaValidationError,
 )
 from milvus_lite.index.brute_force import BruteForceIndex
-from milvus_lite.index.factory import KNOWN_VECTOR_INDEX_TYPES
+from milvus_lite.index.factory import IMPLEMENTED_DENSE_INDEX_TYPES, KNOWN_VECTOR_INDEX_TYPES
 from milvus_lite.index.files import index_sidecar_suffix, parse_index_sidecar_name
 from milvus_lite.index.scalar import (
     IMPLEMENTED_SCALAR_INDEX_TYPES,
@@ -85,6 +85,7 @@ from milvus_lite.schema.validation import (
 from milvus_lite.storage.paths import normalize_rel_path, persisted_rel_path
 from milvus_lite.schema.timestamptz import validate_timezone_name
 from milvus_lite.search.assembler import assemble_candidates, segment_pk_page
+from milvus_lite.search.distance import SUPPORTED_METRICS
 from milvus_lite.search.executor import execute_search
 from milvus_lite.search.executor_indexed import execute_search_with_index
 from milvus_lite.storage.manifest import Manifest
@@ -102,7 +103,7 @@ if False:  # TYPE_CHECKING
 _SegmentKey = Tuple[str, str]
 
 
-def _validate_scalar_index_request(dtype: DataType, index_type: str) -> None:
+def _validate_scalar_index_request(dtype: DataType, index_type: str, metric_type: str) -> None:
     if index_type not in KNOWN_SCALAR_INDEX_TYPES:
         raise SchemaValidationError(
             f"unknown scalar index_type {index_type!r}; supported scalar index_type: INVERTED"
@@ -114,6 +115,10 @@ def _validate_scalar_index_request(dtype: DataType, index_type: str) -> None:
     if dtype not in SUPPORTED_DTYPES_BY_SCALAR_INDEX_TYPE[index_type]:
         raise SchemaValidationError(
             f"field type {dtype.name} does not support scalar index"
+        )
+    if metric_type != "NONE":
+        raise SchemaValidationError(
+            f"scalar index_type {index_type!r} requires metric_type 'NONE', got {metric_type!r}"
         )
 
 
@@ -1615,12 +1620,15 @@ class Collection:
         field_name: str,
         index_params: dict,
     ) -> None:
-        """Persist an IndexSpec on the manifest. Does NOT build any
-        index here — that happens at load() time, mirroring Milvus.
+        """Validate and persist an index without changing the load state.
+
+        Vector fields require index_type and metric_type. Supported scalar
+        fields default to INVERTED and accept only an omitted metric or NONE.
+        When loaded, build indexes for existing segments immediately.
 
         Args:
-            field_name: must be a vector field declared in the schema.
-            index_params: dict containing at minimum::
+            field_name: field declared in the schema.
+            index_params: index configuration, e.g. for a dense vector::
 
                 {
                     "index_type":  "HNSW" | "BRUTE_FORCE" | ...,
@@ -1631,13 +1639,7 @@ class Collection:
 
         Raises:
             IndexAlreadyExistsError: an index already exists
-            SchemaValidationError:   field_name doesn't exist or isn't
-                                     a vector field
-            ValueError:              metric_type / index_type missing or invalid
-
-        Side effect: collection moves to ``released`` state. The user
-        must call ``load()`` to actually build segment indexes and
-        re-enable search.
+            SchemaValidationError: unknown field or incompatible index configuration
         """
         with self._maintenance_lock:
             self._check_open()
@@ -1653,30 +1655,41 @@ class Collection:
                 error_message=f"unknown field {field_name!r} for create_index",
             )
 
-            index_type = str(index_params["index_type"]).upper()
-            build_params = dict(index_params.get("params") or {})
-            metric_type = index_params.get("metric_type")
-            if isinstance(metric_type, str):
-                metric_type = metric_type.upper()
             if target.dtype in (DataType.FLOAT_VECTOR, DataType.SPARSE_FLOAT_VECTOR):
-                if metric_type is None:
+                for key in ("index_type", "metric_type"):
+                    if index_params.get(key) is None:
+                        raise SchemaValidationError(
+                            f"create_index missing required {key!r} parameter"
+                        )
+
+            index_type = str(index_params.get("index_type", "INVERTED")).upper()
+            build_params = dict(index_params.get("params") or {})
+            metric_type = index_params.get("metric_type", "NONE")
+            if not isinstance(metric_type, str):
+                raise SchemaValidationError(f"field {field_name!r}: metric_type must be a string")
+            metric_type = metric_type.upper()
+
+            if target.dtype == DataType.FLOAT_VECTOR:
+                if index_type not in IMPLEMENTED_DENSE_INDEX_TYPES:
                     raise SchemaValidationError(
-                        "create_index missing required 'metric_type' parameter"
+                        f"field {field_name!r}: unsupported dense index_type {index_type!r}"
                     )
+                if metric_type not in SUPPORTED_METRICS:
+                    raise SchemaValidationError(
+                        f"field {field_name!r}: unsupported dense metric_type {metric_type!r}"
+                    )
+            elif target.dtype == DataType.SPARSE_FLOAT_VECTOR:
+                self._validate_sparse_index_config(
+                    field_name, index_type, metric_type, build_params,
+                    index_params.get("search_params") or {},
+                )
             else:
                 if index_type in KNOWN_VECTOR_INDEX_TYPES:
                     raise SchemaValidationError(
                         f"field {field_name!r} has type {target.dtype.name}; "
                         f"create_index with index_type {index_type!r} requires a vector field"
                     )
-                _validate_scalar_index_request(target.dtype, index_type)
-                metric_type = metric_type or "NONE"
-
-            if target.dtype == DataType.SPARSE_FLOAT_VECTOR:
-                self._validate_sparse_index_config(
-                    field_name, index_type, metric_type, build_params,
-                    index_params.get("search_params") or {},
-                )
+                _validate_scalar_index_request(target.dtype, index_type, metric_type)
 
             spec = IndexSpec(
                 field_name=field_name,
