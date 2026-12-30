@@ -74,6 +74,26 @@ def test_search_returns_top_k(loaded_collection):
     assert len(res[0]) == 5         # top_k = 5
 
 
+def test_search_preserves_field_names_that_look_like_json(milvus_client):
+    schema = milvus_client.create_schema(auto_id=False)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    idx = milvus_client.prepare_index_params()
+    for name in ("vec", "null"):
+        schema.add_field(name, DataType.FLOAT_VECTOR, dim=2)
+        idx.add_index(field_name=name, index_type="FLAT", metric_type="COSINE", params={})
+    schema.add_field("true", DataType.INT64)
+    milvus_client.create_collection("demo", schema=schema, index_params=idx)
+    milvus_client.insert("demo", [
+        {"id": 1, "vec": [1, 0], "null": [0, 1], "true": 5},
+        {"id": 2, "vec": [0, 1], "null": [1, 0], "true": 5},
+    ])
+
+    res = milvus_client.search(
+        "demo", data=[[1.0, 0.0]], anns_field="null", group_by_field="true", limit=2
+    )
+    assert [hit["id"] for hit in res[0]] == [2]
+
+
 def test_search_multiple_queries(loaded_collection):
     res = loaded_collection.search(
         "demo",
