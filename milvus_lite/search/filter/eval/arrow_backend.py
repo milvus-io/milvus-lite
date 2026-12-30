@@ -13,6 +13,7 @@ would have to interpret.
 from __future__ import annotations
 
 import functools
+from itertools import repeat
 from typing import TYPE_CHECKING, Union
 
 import pyarrow as pa
@@ -142,7 +143,28 @@ def _eval(node, table):
         left = _eval(node.left, table)
         right = _eval(node.right, table)
         kernel = _CMP_KERNELS[node.op]
-        return kernel(left, right)
+        try:
+            return kernel(left, right)
+        except pa.ArrowInvalid:
+            if not (
+                (pa.types.is_integer(left.type) and pa.types.is_floating(right.type))
+                or (pa.types.is_floating(left.type) and pa.types.is_integer(right.type))
+            ):
+                raise
+            # Arrow rejects integers outside the exact range of the float
+            # type. An unsafe cast would make adjacent integers compare equal.
+            from milvus_lite.search.filter.eval.python_backend import _CMP_OPS
+
+            def values(operand):
+                if isinstance(operand, pa.Scalar):
+                    return repeat(operand.as_py(), table.num_rows)
+                return operand.to_pylist()
+
+            compare = _CMP_OPS[node.op]
+            return pa.array([
+                None if a is None or b is None else compare(a, b)
+                for a, b in zip(values(left), values(right))
+            ], type=pa.bool_())
 
     if isinstance(node, InOp):
         col = _eval(node.field, table)
