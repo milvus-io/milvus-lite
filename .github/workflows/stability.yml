@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: "0 18 * * *"
 
+permissions:
+  contents: read
+
 jobs:
   long-tests:
     runs-on: ubuntu-latest

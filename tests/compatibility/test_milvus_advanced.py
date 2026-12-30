@@ -68,11 +68,11 @@ def rvecs(n, dim=DIM, seed=SEED):
 
 class TestLocalDBMode:
 
-    def test_local_db_uri(self):
+    def test_local_db_uri(self, tmp_path):
         """MilvusClient('./xxx.db') automatically starts a local server"""
-        db_path = tempfile.mktemp(suffix=".db", prefix="lite_dropin_")
+        db_path = str(tmp_path / "lite_dropin.db")
+        c = MilvusClient(db_path)
         try:
-            c = MilvusClient(db_path)
             c.create_collection("dropin_test", dimension=DIM)
             assert c.has_collection("dropin_test") is True
 
@@ -85,30 +85,30 @@ class TestLocalDBMode:
             results = c.search("dropin_test", data=[vecs[0]], limit=3,
                                output_fields=["id"])
             assert results[0][0]["entity"]["id"] == 0
-            c.close()
         finally:
-            shutil.rmtree(db_path, ignore_errors=True)
+            c.close()
 
-    def test_local_db_persistence(self):
+    def test_local_db_persistence(self, tmp_path):
         """local.db mode data persistence"""
-        db_path = tempfile.mktemp(suffix=".db", prefix="lite_persist_")
+        db_path = str(tmp_path / "lite_persist.db")
+        # Write phase
+        c1 = MilvusClient(db_path)
         try:
-            # Write phase
-            c1 = MilvusClient(db_path)
             c1.create_collection("persist", dimension=DIM)
             vecs = rvecs(3)
             c1.insert("persist", [{"id": i, "vector": vecs[i]} for i in range(3)])
+        finally:
             c1.close()
 
-            # Read phase
-            c2 = MilvusClient(db_path)
+        # Read phase
+        c2 = MilvusClient(db_path)
+        try:
             assert c2.has_collection("persist") is True
             c2.load_collection("persist")
             got = c2.get("persist", ids=[0, 1, 2])
             assert len(got) == 3
-            c2.close()
         finally:
-            shutil.rmtree(db_path, ignore_errors=True)
+            c2.close()
 
 
 # ====================================================================
