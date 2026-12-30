@@ -123,7 +123,7 @@ class ScalarInvertedIndex:
         if op == "in":
             return self._in(predicate.values)
         if op == "not in":
-            return ~self._in(predicate.values)
+            return (~self._in(predicate.values)) & (~self.null_mask)
         if op in ("<", "<=", ">", ">="):
             return self._range(op, predicate.value)
         if op == "is null":

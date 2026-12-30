@@ -151,12 +151,13 @@ def _eval(node, table):
         # type compatibility with the field, so pyarrow's auto-cast
         # handles any int/float promotion.
         py_values = [_eval(el, table).as_py() for el in node.values.elements]
-        if not py_values:
-            # Empty list: `in []` → all False, `not in []` → all True.
-            val = node.negate  # False for `in`, True for `not in`
-            return pa.array([val] * len(col), type=pa.bool_())
-        value_set = pa.array(py_values)
-        result = pc.is_in(col, value_set=value_set)
+        if py_values:
+            result = pc.is_in(col, value_set=pa.array(py_values))
+        else:
+            result = pa.repeat(False, len(col))
+        # is_in treats null as a non-match. Keep it unknown through negation.
+        if col.null_count:
+            result = pc.if_else(pc.is_valid(col), result, None)
         if node.negate:
             result = pc.invert(result)
         return result
