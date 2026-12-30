@@ -1070,6 +1070,21 @@ def test_query_json_chained_string(col_json):
     assert ids == {3}
 
 
+@pytest.mark.parametrize("pattern, expected", [
+    ("doc", {0}),
+    ("%oc", {0}),
+    ("doc_", {1}),
+    ("doc%", {0, 1, 2}),
+])
+def test_query_json_like_trailing_newlines(col_json, pattern, expected):
+    col_json.insert([
+        {"id": i, "vec": [1, 0, 0, 0], "info": {"title": title}}
+        for i, title in enumerate(["doc", "doc\n", "doc\n\n"])
+    ])
+    rows = col_json.query(f'info["title"] like "{pattern}"')
+    assert {row["id"] for row in rows} == expected
+
+
 def test_query_json_single_level_still_works(col_json):
     """info["a"] should still work (returns dict, compared dynamically)."""
     _populate_json(col_json)

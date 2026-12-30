@@ -73,7 +73,7 @@ _ARITH_OPS = {
 
 
 def _like_to_regex(pattern: str) -> "re.Pattern[str]":
-    """Translate a SQL LIKE pattern to a Python regex (anchored).
+    """Translate a SQL LIKE pattern to a Python regex for fullmatch.
 
     Wildcards:
         '%' → '.*'
@@ -89,7 +89,7 @@ def _like_to_regex(pattern: str) -> "re.Pattern[str]":
             out.append(".")
         else:
             out.append(re.escape(ch))
-    return re.compile("^" + "".join(out) + "$", re.DOTALL)
+    return re.compile("".join(out), re.DOTALL)
 
 
 # Cache compiled LIKE patterns to avoid recompiling per row.
@@ -225,7 +225,7 @@ def _eval_row(node, row: dict) -> Any:
         if not isinstance(value, str):
             return False
         regex = _get_like_regex(node.pattern.value)
-        return regex.match(value) is not None
+        return regex.fullmatch(value) is not None
 
     if isinstance(node, IsNullOp):
         # The operand may be a FieldRef, PathAccess, or MetaAccess; all
