@@ -100,8 +100,9 @@ def evaluate_hybrid(
         tmp = replace(compiled, ast=rewritten, backend="arrow")
         return evaluate_arrow(tmp, augmented)
     except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError,
-            TypeError, NotImplementedError, KeyError) as _exc:
+            TypeError, NotImplementedError, KeyError, OverflowError) as _exc:
         # Any failure on the fast path — heterogeneous JSON types,
+        # integers outside Arrow's inferred int64 range,
         # all-null synthetic column with no compatible arrow kernel,
         # or any other type-mismatch surfacing inside evaluate_arrow —
         # falls back to the row-wise python_backend for this single
