@@ -92,6 +92,17 @@ def test_interval_literal():
     assert e.value == (2 * 24 + 6) * 3600 * 1_000_000
 
 
+@pytest.mark.parametrize("literal, micros", [
+    ("PT1.000001S", 1_000_001),
+    ("PT1.0000019S", 1_000_001),
+    ("PT0.00000001M0.0000004S", 1),
+])
+def test_fractional_interval_literal(literal, micros):
+    e = parse_expr(f"INTERVAL '{literal}'")
+    assert isinstance(e, IntervalLit)
+    assert e.value == micros
+
+
 # ---------------------------------------------------------------------------
 # Field references
 # ---------------------------------------------------------------------------

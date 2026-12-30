@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -149,7 +150,8 @@ def parse_interval_micros(value: str) -> int:
         raise SchemaValidationError(
             f"unsupported INTERVAL {value!r}; supported examples: P1D, PT3H, P2DT6H"
         )
-    parts = {k: float(v) if v is not None else 0.0 for k, v in m.groupdict().items()}
+    # Keep decimal components exact until truncating the total to microseconds.
+    parts = {k: Fraction(v or "0") for k, v in m.groupdict().items()}
     if not any(parts.values()) and value.upper() != "P0D":
         raise SchemaValidationError(
             f"unsupported INTERVAL {value!r}; supported examples: P1D, PT3H, P2DT6H"
