@@ -37,6 +37,10 @@ class _FakeCollectionSchema:
                 SimpleNamespace(name="id", dtype="INT64"),
                 SimpleNamespace(name="vec", dtype="FLOAT_VECTOR"),
                 SimpleNamespace(name="text", dtype="VARCHAR"),
+                SimpleNamespace(name="weights", dtype="SPARSE_FLOAT_VECTOR"),
+                SimpleNamespace(
+                    name="sparse", dtype="SPARSE_FLOAT_VECTOR", is_function_output=True
+                ),
             ],
         )
 
@@ -51,8 +55,8 @@ class _FakeMilvusClient:
         self.closed = False
         self.iterator = _FakeIterator([
             [
-                {"id": 10, "vec": [1.0, 0.0], "text": "a"},
-                {"id": 11, "vec": [0.0, 1.0], "text": "b"},
+                {"id": 10, "vec": [1.0, 0.0], "text": "a", "sparse": {1: 0.5}},
+                {"id": 11, "vec": [0.0, 1.0], "text": "b", "weights": {2: 0.3}},
             ],
             [
                 {"id": 12, "vec": [0.5, 0.5], "text": "c"},
@@ -131,7 +135,7 @@ def fake_dump_deps(monkeypatch):
     return _FakeMilvusClient.instances
 
 
-def test_dump_collection_writes_rows_and_drops_auto_id(tmp_path, fake_dump_deps):
+def test_dump_collection_omits_auto_id_and_function_outputs(tmp_path, fake_dump_deps):
     db_path = tmp_path / "demo.db"
     db_path.mkdir()
     out_path = tmp_path / "dump"
@@ -163,7 +167,7 @@ def test_dump_collection_writes_rows_and_drops_auto_id(tmp_path, fake_dump_deps)
     assert writer.committed is True
     assert writer.rows == [
         {"vec": [1.0, 0.0], "text": "a"},
-        {"vec": [0.0, 1.0], "text": "b"},
+        {"vec": [0.0, 1.0], "text": "b", "weights": {2: 0.3}},
         {"vec": [0.5, 0.5], "text": "c"},
     ]
 
