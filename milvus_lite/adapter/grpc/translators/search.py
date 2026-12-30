@@ -83,14 +83,16 @@ def parse_search_request(request, default_metric_type: Optional[str] = None) -> 
     partition_names = list(request.partition_names) or None
     output_fields = list(request.output_fields) or None
 
-    # anns_field: which vector field to search on.
-    # pymilvus puts it in search_params as "anns_field" (JSON string).
     raw_params: dict = {}
     for kv in request.search_params:
         try:
-            raw_params[kv.key] = json.loads(kv.value)
+            value = json.loads(kv.value)
         except (json.JSONDecodeError, ValueError):
-            raw_params[kv.key] = kv.value
+            value = kv.value
+        # PyMilvus can send bare field names like "null" or "true".
+        if kv.key in ("anns_field", "group_by_field") and not isinstance(value, str):
+            value = kv.value
+        raw_params[kv.key] = value
     anns_field = raw_params.get("anns_field")
     if isinstance(anns_field, str) and anns_field:
         pass  # use it
