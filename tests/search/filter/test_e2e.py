@@ -144,6 +144,10 @@ DIFFERENTIAL_EXPRESSIONS = [
     "age - 5 > 20",
     "age * 2 >= 50",
     "age / 2 < 30",
+    "age / 0 > 0",
+    "age / score > 100",
+    "not (1 / (age - 30) <= 0)",
+    "score / 0 != 0 or active == true",
     "score * 2 > 1.0",
     "score + 0.1 < 0.6",
     "age + score > 25.5",     # int + float promotion

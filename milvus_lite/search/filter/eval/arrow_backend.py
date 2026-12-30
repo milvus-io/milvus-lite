@@ -184,6 +184,8 @@ def _eval(node, table):
         if node.op == "/":
             left = _to_float(left)
             right = _to_float(right)
+            # Match the Python backend's null result for division by zero.
+            right = pc.if_else(pc.equal(right, 0), None, right)
         kernel = _ARITH_KERNELS[node.op]
         return kernel(left, right)
 
