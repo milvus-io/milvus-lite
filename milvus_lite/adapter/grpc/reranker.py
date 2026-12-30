@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 def parse_rank_params(kv_pairs) -> dict:
     """Decode rank_params KeyValuePair list from HybridSearchRequest.
 
-    Returns dict with keys: strategy, params, limit, offset.
+    Returns the strategy, parameters, pagination, rounding and grouping options.
     """
     raw: dict = {}
     for kv in kv_pairs:
@@ -42,6 +42,7 @@ def parse_rank_params(kv_pairs) -> dict:
         "params": raw.get("params", {}),
         "limit": int(raw.get("limit", 10)),
         "offset": int(raw.get("offset", 0)),
+        "round_decimal": int(raw.get("round_decimal", -1)),
         "group_by_field": group_by_field,
         "group_size": int(group_size) if group_size is not None else None,
         "strict_group_size": bool(strict_group_size) if strict_group_size is not None else None,

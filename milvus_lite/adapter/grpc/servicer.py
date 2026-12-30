@@ -1261,6 +1261,7 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
             search_params = {
                 "limit": rp["limit"],
                 "offset": rp["offset"],
+                "round_decimal": rp["round_decimal"],
                 "group_by_field": gb_field,
                 "group_size": rp.get("group_size") or 1,
                 "metric_types": route_metrics,
