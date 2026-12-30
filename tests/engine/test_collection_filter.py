@@ -903,6 +903,17 @@ def test_query_dynamic_bare_in_list(col_dynamic):
     assert ids == {"a", "c", "d"}
 
 
+@pytest.mark.parametrize("value", [["tech"], {"name": "tech"}])
+def test_dynamic_membership_with_non_scalar_value(col_dynamic, value):
+    col_dynamic.insert([
+        {"id": "a", "vec": [1.0, 0.0, 0.0, 0.0], "age": 18, "category": "tech"},
+        {"id": "b", "vec": [0.0, 1.0, 0.0, 0.0], "age": 25, "category": value},
+        {"id": "c", "vec": [0.0, 0.0, 1.0, 0.0], "age": 30},
+    ])
+    assert [r["id"] for r in col_dynamic.query('category in ["tech"]')] == ["a"]
+    assert [r["id"] for r in col_dynamic.query('category not in ["tech"]')] == ["b"]
+
+
 def test_search_dynamic_bare_filter(col_dynamic):
     _populate_dynamic(col_dynamic)
     results = col_dynamic.search(

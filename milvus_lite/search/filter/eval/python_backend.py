@@ -169,6 +169,9 @@ def _eval_row(node, row: dict) -> Any:
         val = _eval_row(node.field, row)
         if val is None:
             return None  # NULL propagation (Kleene logic)
+        # IN lists contain only scalar literals, so JSON containers never match.
+        if isinstance(val, (list, dict)):
+            return node.negate
         members = {_eval_row(el, row) for el in node.values.elements}
         result = val in members
         return (not result) if node.negate else result
