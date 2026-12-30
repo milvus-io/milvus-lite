@@ -353,6 +353,24 @@ def test_dispatcher_arrow(sample_table, schema):
     assert pa.types.is_boolean(result.type)
 
 
+@pytest.mark.parametrize("expr, expected", [
+    ("age > 0.5", [True, True, False]),
+    ("age == 9007199254740992.0", [True, False, False]),
+    ("9007199254740992.0 < age", [False, True, False]),
+    ("not (age > score)", [True, False, False]),
+])
+def test_large_int_float_comparison(expr, expected, schema):
+    from milvus_lite.search.filter.eval import evaluate
+
+    table = pa.table({
+        "age": [2**53, 2**53 + 1, None],
+        "score": pa.array([float(2**53), float(2**53), 0.0], type=pa.float32()),
+    })
+    compiled = compile_str(expr, schema)
+    assert compiled.backend == "arrow"
+    assert evaluate(compiled, table).to_pylist() == expected
+
+
 def test_dispatcher_python(sample_table, schema):
     from milvus_lite.search.filter.eval import evaluate
     compiled = force_python(compile_str("age > 25", schema))

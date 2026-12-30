@@ -162,7 +162,7 @@ def test_fully_indexed_filter_keeps_original_plan(partial_schema):
 
 
 @pytest.mark.parametrize("condition", ["age < 1.5", "age in [1.5]"])
-def test_partial_filter_preserves_arrow_integer_cast_checks(condition):
+def test_partial_filter_preserves_mixed_numeric_semantics(condition):
     from types import SimpleNamespace
 
     from milvus_lite.search.filter import evaluate_mask
@@ -177,10 +177,15 @@ def test_partial_filter_preserves_arrow_integer_cast_checks(condition):
     seg = SimpleNamespace(table=table, scalar_indexes={"id": index})
     compiled = compile_filter(f"id == 1 and {condition}", schema)
     plan = plan_indexed_filter(compiled, {"id"})
-    with pytest.raises(pa.ArrowInvalid):
-        evaluate_mask(compiled, table)
-    with pytest.raises(pa.ArrowInvalid):
-        evaluate_segment_filter(seg, compiled, plan)
+    assert plan is None
+    if condition == "age < 1.5":
+        assert evaluate_mask(compiled, table).tolist() == [True, False]
+        assert evaluate_segment_filter(seg, compiled, plan).tolist() == [True, False]
+    else:
+        with pytest.raises(pa.ArrowInvalid):
+            evaluate_mask(compiled, table)
+        with pytest.raises(pa.ArrowInvalid):
+            evaluate_segment_filter(seg, compiled, plan)
 
 
 @pytest.mark.parametrize("tenants,expected", [
