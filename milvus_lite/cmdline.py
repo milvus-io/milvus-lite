@@ -98,15 +98,15 @@ def dump_collection(
         )
         total_rows = _collection_row_count(client, collection_name)
         primary_field = getattr(schema, "primary_field", None)
-        auto_pk_name = (
-            primary_field.name
-            if primary_field is not None
-            and (
-                getattr(primary_field, "auto_id", False)
-                or getattr(schema, "auto_id", False)
-            )
-            else None
-        )
+        generated_fields = {
+            field.name for field in schema.fields
+            if getattr(field, "is_function_output", False)
+        }
+        if primary_field is not None and (
+            getattr(primary_field, "auto_id", False)
+            or getattr(schema, "auto_id", False)
+        ):
+            generated_fields.add(primary_field.name)
         bfloat16_fields, binary_fields = _special_vector_fields(
             schema.fields,
             pymilvus_api.DataType,
@@ -138,7 +138,7 @@ def dump_collection(
                 for row in rows:
                     _normalize_row(
                         row,
-                        auto_pk_name=auto_pk_name,
+                        generated_fields=generated_fields,
                         bfloat16_fields=bfloat16_fields,
                         binary_fields=binary_fields,
                     )
@@ -340,12 +340,12 @@ def _special_vector_fields(
 def _normalize_row(
     row: dict[str, Any],
     *,
-    auto_pk_name: Optional[str],
+    generated_fields: Iterable[str],
     bfloat16_fields: Iterable[str],
     binary_fields: Iterable[str],
 ) -> None:
-    if auto_pk_name:
-        row.pop(auto_pk_name, None)
+    for name in generated_fields:
+        row.pop(name, None)
 
     for name in bfloat16_fields:
         if name in row and row[name] is not None:
