@@ -108,6 +108,10 @@ DIFFERENTIAL_EXPRESSIONS = [
     "age not in [10, 25, 50]",
     "category in ['tech', 'news']",
     "category not in ['blog']",
+    "title not in ['ai']",
+    "not (title in ['ai'])",
+    "title not in []",
+    "not (title in [] or age == 10)",
     # ── Logical AND / OR ────────────────────────────────────────
     "age > 18 and category == 'tech'",
     "age > 18 or category == 'tech'",
@@ -546,6 +550,8 @@ _META_DIFF_EXPRS = [
     'age > 20 and $meta["category"] == "tech"',
     'age < 50 or $meta["score"] > 0.8',
     'not ($meta["category"] == "blog")',
+    'priority not in [1, 3]',
+    'not (priority in [1, 3])',
     # NOTE: `$meta[...] in [...]` is rejected by the parser today —
     # `in` requires a FieldRef on the LHS, not a MetaAccess. When the
     # parser is extended to allow it (Phase F4+), add it here.

@@ -33,7 +33,10 @@ def test_in_and_null_semantics():
     assert np.flatnonzero(mask).tolist() == [1, 4]
 
     mask = idx.match(ScalarPredicate("not in", "category", values=("tech",)))
-    assert np.flatnonzero(mask).tolist() == [1, 3, 4]
+    assert np.flatnonzero(mask).tolist() == [1, 4]
+
+    mask = idx.match(ScalarPredicate("not in", "category", values=()))
+    assert np.flatnonzero(mask).tolist() == [0, 1, 2, 4]
 
     mask = idx.match(ScalarPredicate("is null", "category"))
     assert np.flatnonzero(mask).tolist() == [3]
