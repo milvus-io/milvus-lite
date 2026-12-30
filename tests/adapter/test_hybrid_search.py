@@ -628,6 +628,22 @@ def test_hybrid_timestamptz_timezone_and_time_fields(milvus_client):
     milvus_client.drop_collection(name)
 
 
+def test_hybrid_round_decimal(milvus_client):
+    name = _create_hybrid_l2_projection_collection(milvus_client, "hybrid_round")
+    req = AnnSearchRequest(data=[[1.0, 0.0]], anns_field="dense", param={}, limit=3)
+
+    [hits] = milvus_client.hybrid_search(
+        name, reqs=[req], ranker=RRFRanker(k=60), limit=3,
+    )
+    assert [hit["distance"] for hit in hits] == pytest.approx([1 / 61, 1 / 62, 1 / 63])
+
+    [rounded] = milvus_client.hybrid_search(
+        name, reqs=[req], ranker=RRFRanker(k=60), limit=3, round_decimal=0,
+    )
+    assert [hit["id"] for hit in rounded] == [1, 2, 3]
+    assert [hit["distance"] for hit in rounded] == [0.0, 0.0, 0.0]
+
+
 def test_hybrid_single_route_same_as_search(milvus_client):
     """Hybrid with one route should produce same results as plain search."""
     name = _create_hybrid_collection(milvus_client, "hybrid_single")
