@@ -622,6 +622,18 @@ def test_meta_hybrid_falls_back_on_mixed_types(schema_dynamic):
     assert result.to_pylist() == python_result.to_pylist()
 
 
+@pytest.mark.parametrize("value", [2**63, -(2**63) - 1])
+def test_meta_hybrid_falls_back_on_integer_overflow(schema_dynamic, value):
+    from milvus_lite.search.filter.eval import evaluate
+
+    table = pa.table({
+        "$meta": [json.dumps({"external_id": value}), '{"external_id": 7}', None],
+    })
+    source = "external_id == 7"
+    compiled = compile_expr(parse_expr(source), schema_dynamic, source=source)
+    assert evaluate(compiled, table).to_pylist() == [False, True, False]
+
+
 def test_meta_hybrid_record_batch_input(meta_table, schema_dynamic):
     """RecordBatch (rather than Table) input should still be handled."""
     batch = meta_table.to_batches()[0]
