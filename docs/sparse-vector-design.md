@@ -257,10 +257,10 @@ Preserve the current weighted-query BM25 formula, configurable `k1` and `b`, and
 source-local statistics. Fixing global BM25 statistics is independent work.
 Field-aware text preparation feeds TF dictionaries to this existing formula.
 
-Keep score-sign conversion separate from this change: the index returns negative
-scores for both modes; the Engine currently exposes positive IP and negative BM25
-distances. Existing BM25 fusion helpers account for that sign. Do not change BM25
-public score signs incidentally or negate IP a second time in HybridSearch.
+Both sparse indexes negate scores internally so smaller distances sort first.
+The Engine converts those distances back to IP and BM25 scores for range
+filtering and public results. Hybrid search and function chains consume the
+returned scores directly. Higher scores indicate better matches.
 
 ## 5. Storage and lifecycle
 
@@ -297,10 +297,11 @@ index map and avoids ambiguity with real field names and dense indexes.
 
 A cached entry is usable only when its concrete index implementation and relevant
 parameters match the effective configuration. IP selects `SparseIpIndex`; BM25
-selects `SparseInvertedIndex` and additionally checks `k1` and `b`. Keep any cache
-configuration metadata with the cache entry rather than requiring a mutable
-metric selector on both scorers. Publish an immutable replacement without changing
-an index still referenced by a search snapshot.
+selects `SparseInvertedIndex` and checks `k1`, `b`, and the set of live rows.
+Deleted and superseded rows are excluded from BM25 statistics. Scalar filters
+only restrict the hits for a query, so they do not invalidate the cache.
+Publish an immutable replacement without changing an index still referenced
+by a search snapshot.
 
 - `release_index(field_name)` also removes that field's sparse cache.
 - `release_index()` clears all sparse caches.

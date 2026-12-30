@@ -62,7 +62,7 @@ def test_pymilvus_bm25_omitted_metric_uses_its_own_index(milvus_client):
     name = _setup(milvus_client)
     [hits] = milvus_client.search(name, data=["alpha"], anns_field="bm25", search_params={}, limit=2)
     assert [hit["id"] for hit in hits] == [1]
-    assert hits[0]["distance"] < 0  # Preserve current BM25 public score convention.
+    assert hits[0]["distance"] > 0
 
 
 @pytest.mark.parametrize("field,metric,data", [

@@ -415,7 +415,7 @@ def test_execute_does_not_mutate_input_results_or_entities():
 @pytest.mark.parametrize(
     ("metric_type", "distance", "expected"),
     [
-        ("BM25", 2.5, -2.5),
+        ("BM25", 2.5, 2.5),
         ("COSINE", 0.8, 0.8),
         ("IP", 0.7, 0.7),
         ("L2", 1.2, 1.2),
@@ -432,7 +432,7 @@ def test_hit_score_for_chain_matches_search_metric_behavior(
     ) == expected
 
 
-def test_execute_uses_bm25_score_conversion_for_final_distance():
+def test_execute_preserves_bm25_score_for_final_distance():
     plan = prepare_search_function_chain(
         function_chains=[_search_chain_proto(_limit_proto(1))],
         has_function_score=False,
@@ -449,7 +449,7 @@ def test_execute_uses_bm25_score_conversion_for_final_distance():
         primary_field_name="id",
     )
 
-    assert reranked[0][0]["distance"] == -2.5
+    assert reranked[0][0]["distance"] == 2.5
 
 
 @pytest.mark.parametrize("source", ["metadata", "entity"])

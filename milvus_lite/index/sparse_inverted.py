@@ -48,6 +48,13 @@ class SparseInvertedIndex:
         self._df: Dict[int, int] = {}
         # per-doc token count
         self._doc_lengths: np.ndarray = np.array([], dtype=np.float32)
+        self._build_mask: Optional[np.ndarray] = None
+
+    def matches_live_rows(self, live_rows: np.ndarray) -> bool:
+        """Check whether the cached corpus statistics cover these exact rows."""
+        if self._build_mask is None:
+            return self.doc_count == len(live_rows) and bool(live_rows.all())
+        return np.array_equal(self._build_mask, live_rows)
 
     def build(
         self,
@@ -93,6 +100,7 @@ class SparseInvertedIndex:
         self.doc_count = valid_count
         self.avgdl = total_length / valid_count if valid_count > 0 else 0.0
         self._doc_lengths = doc_lengths
+        self._build_mask = valid_mask.copy() if valid_mask is not None else None
 
     def search(
         self,
