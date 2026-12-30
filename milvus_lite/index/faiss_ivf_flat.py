@@ -31,6 +31,7 @@ from typing import Optional, Tuple
 import numpy as np
 import faiss
 
+from milvus_lite.index import faiss_io
 from milvus_lite.index.protocol import VectorIndex
 
 
@@ -190,12 +191,12 @@ class FaissIvfFlatIndex(VectorIndex):
 
     def save(self, path: str) -> None:
         """Persist via faiss.write_index."""
-        faiss.write_index(self._index, path)
+        faiss_io.write_index(self._index, path)
 
     @classmethod
     def load(cls, path: str, metric: str, dim: int) -> "FaissIvfFlatIndex":
         """Reload via faiss.read_index."""
-        index = faiss.read_index(path)
+        index = faiss_io.read_index(path)
         n = int(index.ntotal)
         if index.d != dim:
             raise ValueError(
