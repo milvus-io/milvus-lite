@@ -567,6 +567,31 @@ def test_search_partition_filter(tmp_path, schema):
     col.close()
 
 
+@pytest.mark.parametrize("flush_replacement", [False, True])
+def test_search_partition_hides_superseded_vectors_before_top_k(col, flush_replacement):
+    col.create_partition("other")
+    query = [1.0, 0.0, 0.0, 0.0]
+    col.insert([
+        {"id": "moved", "vec": query, "score": 1.0},
+        {"id": "stays", "vec": [0.5, 0.5, 0.0, 0.0], "score": 2.0},
+    ])
+    col.flush()
+    col._wait_for_bg()
+    col.upsert(
+        [{"id": "moved", "vec": [0.0, 1.0, 0.0, 0.0], "score": 3.0}],
+        partition_name="other",
+    )
+    if flush_replacement:
+        col.flush()
+        col._wait_for_bg()
+
+    [hits] = col.search([query], partition_names=["_default"], top_k=1)
+    assert [hit["id"] for hit in hits] == ["stays"]
+    assert col.search([query], partition_names=["_default"], expr="score == 1") == [[]]
+    [hits] = col.search([query], partition_names=["other"], output_fields=["score"])
+    assert [(hit["id"], hit["entity"]["score"]) for hit in hits] == [("moved", 3.0)]
+
+
 def test_search_multi_query(tmp_path, schema):
     data_dir = str(tmp_path / "d")
     col = Collection("c", data_dir, schema)
