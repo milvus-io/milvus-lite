@@ -1500,6 +1500,47 @@ class Collection:
             return
         self._trigger_flush()
 
+    @_serialized_write
+    def compact(self, partition_name: Optional[str] = None) -> bool:
+        """Synchronously compact segments to reclaim deleted rows and merge files.
+
+        Flushes any pending MemTable writes, drains background maintenance,
+        then runs forced compaction across *partition_name* (or all
+        partitions if omitted). Returns True if any compaction ran.
+        """
+        if partition_name is not None and not self._manifest.has_partition(partition_name):
+            raise PartitionNotFoundError(partition_name)
+
+        flushed = False
+        if self._memtable.size() > 0:
+            self._trigger_flush(schedule_bg=False)
+            flushed = True
+
+        self._wait_for_bg()
+
+        compacted = False
+        with self._maintenance_lock:
+            if self._manifest.needs_recovery:
+                return False
+            partitions = (
+                [partition_name]
+                if partition_name is not None
+                else self._manifest.list_partitions()
+            )
+            for part in partitions:
+                if self._compaction_mgr.maybe_compact(
+                    part, self._manifest, self._delta_index, force=True
+                ):
+                    compacted = True
+            if compacted:
+                self._refresh_segment_cache()
+                self._cleanup_orphan_index_files()
+
+        if flushed or compacted:
+            self._ensure_loaded_segments_indexed()
+
+        return compacted
+
     # ── partition CRUD (Phase 9.1) ──────────────────────────────
 
     @_serialized_write
@@ -2029,7 +2070,7 @@ class Collection:
             or self._recovered_wal_bytes + self._wal.size_bytes >= WAL_SIZE_LIMIT
         )
 
-    def _trigger_flush(self) -> None:
+    def _trigger_flush(self, *, schedule_bg: bool = True) -> None:
         """Flush pipeline — synchronous up to data persistence, then
         compaction + index build are offloaded to the background worker.
 
@@ -2090,7 +2131,8 @@ class Collection:
                     self._refresh_segment_cache()
 
         # ── Steps 5-7: async compaction + index build
-        self._schedule_bg_maintenance()
+        if schedule_bg:
+            self._schedule_bg_maintenance()
 
     def _schedule_bg_maintenance(self) -> None:
         """Submit compaction + post-compaction index build to bg worker.

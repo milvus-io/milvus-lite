@@ -25,6 +25,7 @@ WAL_SIZE_LIMIT = _byte_budget("MILVUS_LITE_WAL_SIZE_LIMIT_BYTES", 256 * 1024 * 1
 MAX_DATA_FILES = 32
 COMPACTION_MIN_FILES_PER_BUCKET = 4
 COMPACTION_BUCKET_BOUNDARIES = [1_000_000, 10_000_000, 100_000_000]  # bytes
+COMPACTION_DELETE_RATIO_THRESHOLD = 0.25
 
 # Max rows a single post-compaction segment may hold. Compaction skips
 # merge groups whose combined row count would exceed this limit. Keeps

@@ -38,13 +38,14 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from milvus_lite.constants import (
     COMPACTION_BUCKET_BOUNDARIES,
+    COMPACTION_DELETE_RATIO_THRESHOLD,
     COMPACTION_MIN_FILES_PER_BUCKET,
     MAX_DATA_FILES,
     MAX_SEGMENT_ROWS,
@@ -89,26 +90,62 @@ class CompactionManager:
         partition: str,
         manifest: "Manifest",
         delta_index: "DeltaIndex",
+        *,
+        force: bool = False,
     ) -> bool:
         """Check if *partition* needs compaction; if so, run it.
 
         Returns True if a compaction was actually performed.
         """
         files = manifest.get_data_files(partition)
-        if len(files) < COMPACTION_MIN_FILES_PER_BUCKET:
+        if not files:
             return False
 
         partition_dir = os.path.join(self._data_dir, "partitions", partition)
-        buckets = self._bucket_files(partition_dir, files)
-        target = self._select_target(buckets, len(files), partition_dir)
-        if target is None:
-            return False
+        compacted = False
 
-        logger.info(
-            "compaction: partition=%s, merging %d files",
-            partition, len(target),
-        )
-        self._compact_files(partition, partition_dir, target, manifest, delta_index)
+        if len(files) >= COMPACTION_MIN_FILES_PER_BUCKET:
+            buckets = self._bucket_files(partition_dir, files)
+            target = self._select_target(buckets, len(files), partition_dir)
+            if target is not None:
+                logger.info(
+                    "compaction: partition=%s, merging %d files",
+                    partition, len(target),
+                )
+                self._compact_files(
+                    partition, partition_dir, target, manifest, delta_index
+                )
+                compacted = True
+
+        remaining = manifest.get_data_files(partition) if compacted else files
+        if remaining:
+            if force:
+                if self._compact_deleted_files(
+                    partition,
+                    partition_dir,
+                    remaining,
+                    manifest,
+                    delta_index,
+                    min_delete_ratio=None,
+                ):
+                    compacted = True
+                elif not compacted:
+                    compacted = self._merge_buckets_force(
+                        partition, partition_dir, remaining, manifest, delta_index
+                    )
+            elif len(delta_index) > 0:
+                if self._compact_deleted_files(
+                    partition,
+                    partition_dir,
+                    remaining,
+                    manifest,
+                    delta_index,
+                    min_delete_ratio=COMPACTION_DELETE_RATIO_THRESHOLD,
+                ):
+                    compacted = True
+
+        if not compacted:
+            return False
 
         # Tombstone GC: safe under concurrent reads because all read
         # paths call DeltaIndex.snapshot() at the start of a request
@@ -118,6 +155,133 @@ class CompactionManager:
         # deleted rows from the segment snapshots they're iterating.
         self._gc_tombstones(manifest, delta_index)
         return True
+
+    def _deleted_row_stats(
+        self,
+        abs_path: str,
+        delta_index: "DeltaIndex",
+    ) -> Tuple[int, int]:
+        """Return (deleted_count, total_rows) reading only pk and _seq."""
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(abs_path, columns=[self._pk_name, "_seq"])
+        total_rows = table.num_rows
+        if total_rows == 0 or len(delta_index) == 0:
+            return 0, total_rows
+        pks = table.column(self._pk_name).to_pylist()
+        seqs = table.column("_seq").to_pylist()
+        deleted_count = sum(
+            1 for pk, seq in zip(pks, seqs) if delta_index.is_deleted(pk, seq)
+        )
+        return deleted_count, total_rows
+
+    def _compact_deleted_files(
+        self,
+        partition: str,
+        partition_dir: str,
+        files: List[str],
+        manifest: "Manifest",
+        delta_index: "DeltaIndex",
+        *,
+        min_delete_ratio: Optional[float],
+    ) -> bool:
+        """Compact files matching delete/empty reclamation criteria."""
+        selected: List[str] = []
+        row_counts: Dict[str, int] = {}
+        for fn in files:
+            abs_path = os.path.join(partition_dir, fn)
+            if not os.path.exists(abs_path):
+                continue
+            deleted_count, total_rows = self._deleted_row_stats(
+                abs_path, delta_index
+            )
+            if total_rows == 0:
+                selected.append(fn)
+                row_counts[fn] = 0
+                continue
+            if min_delete_ratio is None:
+                qualifies = deleted_count > 0
+            else:
+                qualifies = (deleted_count / total_rows) >= min_delete_ratio
+            if qualifies:
+                selected.append(fn)
+                row_counts[fn] = total_rows
+
+        if not selected:
+            return False
+
+        for batch in self._batch_files_by_row_limit(selected, row_counts):
+            logger.info(
+                "compaction: partition=%s, reclaiming deleted rows from %d file(s)",
+                partition, len(batch),
+            )
+            self._compact_files(
+                partition, partition_dir, batch, manifest, delta_index
+            )
+        return True
+
+    def _merge_buckets_force(
+        self,
+        partition: str,
+        partition_dir: str,
+        files: List[str],
+        manifest: "Manifest",
+        delta_index: "DeltaIndex",
+    ) -> bool:
+        """Merge >= 2 same-bucket files under 2*MAX_SEGMENT_ROWS for manual compact."""
+        buckets = self._bucket_files(partition_dir, files)
+        merged_any = False
+        for bucket in buckets:
+            if len(bucket) < 2:
+                continue
+            picked = self._cap_by_row_limit(
+                [fn for fn, _ in bucket], partition_dir
+            )
+            if len(picked) >= 2:
+                logger.info(
+                    "compaction: partition=%s, manual merge of %d files",
+                    partition, len(picked),
+                )
+                self._compact_files(
+                    partition, partition_dir, picked, manifest, delta_index
+                )
+                merged_any = True
+        return merged_any
+
+    @staticmethod
+    def _batch_files_by_row_limit(
+        files: List[str],
+        row_counts: Dict[str, int],
+    ) -> List[List[str]]:
+        """Group *files* into batches under 2*MAX_SEGMENT_ROWS.
+
+        Files already at or above the 2*MAX_SEGMENT_ROWS budget are placed in
+        their own single-file batch so high-delete oversized segments still get
+        reclaimed and split.
+        """
+        budget = 2 * MAX_SEGMENT_ROWS
+        batches: List[List[str]] = []
+        current: List[str] = []
+        current_rows = 0
+        for fn in files:
+            n = row_counts.get(fn, 0)
+            if n >= budget:
+                if current:
+                    batches.append(current)
+                    current = []
+                    current_rows = 0
+                batches.append([fn])
+                continue
+            if current and current_rows + n > budget:
+                batches.append(current)
+                current = [fn]
+                current_rows = n
+            else:
+                current.append(fn)
+                current_rows += n
+        if current:
+            batches.append(current)
+        return batches
 
     # ── bucketing + selection ───────────────────────────────────
 

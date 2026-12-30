@@ -672,3 +672,180 @@ def test_compaction_sync_failure_keeps_input_files(harness, monkeypatch, failure
     assert all(os.path.exists(os.path.join(partition_dir, rel)) for rel in files)
     if failure != "manifest":
         assert Manifest.load(harness["data_dir"]).get_data_files(DEFAULT_PARTITION) == files
+
+
+# ---------------------------------------------------------------------------
+# Delete-ratio reclamation and manual force compaction (#406)
+# ---------------------------------------------------------------------------
+
+def test_deleted_row_stats_reads_only_pk_and_seq(harness, schema, monkeypatch):
+    import pyarrow.parquet as pq
+
+    rel = _write_data_file_with_records(
+        harness,
+        [(i + 1, f"doc_{i}", [0.1, 0.2], f"t{i}") for i in range(4)],
+        seq_min=1, seq_max=4,
+    )
+    abs_path = os.path.join(
+        harness["data_dir"], "partitions", DEFAULT_PARTITION, rel
+    )
+
+    seen_columns = []
+    real_read_table = pq.read_table
+
+    def spy_read_table(path, *args, **kwargs):
+        seen_columns.append(kwargs.get("columns"))
+        return real_read_table(path, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", spy_read_table)
+
+    # Empty delta_index -> 0 deleted, 4 total.
+    assert harness["mgr"]._deleted_row_stats(abs_path, harness["delta_index"]) == (0, 4)
+    assert seen_columns[-1] == ["id", "_seq"]
+
+    # Delete doc_1 with newer seq -> 1 deleted, 4 total.
+    harness["delta_index"].add_batch(pa.RecordBatch.from_pydict(
+        {"id": ["doc_1"], "_seq": [10]},
+        schema=build_delta_schema(schema),
+    ))
+    assert harness["mgr"]._deleted_row_stats(abs_path, harness["delta_index"]) == (1, 4)
+    assert seen_columns[-1] == ["id", "_seq"]
+
+
+def test_auto_compaction_triggers_at_delete_ratio_threshold(harness, schema):
+    # 10 rows in a single file (< COMPACTION_MIN_FILES_PER_BUCKET).
+    rel = _write_data_file_with_records(
+        harness,
+        [(i + 1, f"doc_{i}", [0.1, 0.2], f"t{i}") for i in range(10)],
+        seq_min=1, seq_max=10,
+    )
+    harness["manifest"].save()
+
+    # 2/10 = 20% < 25% -> does NOT auto-compact.
+    harness["delta_index"].add_batch(pa.RecordBatch.from_pydict(
+        {"id": ["doc_0", "doc_1"], "_seq": [100, 100]},
+        schema=build_delta_schema(schema),
+    ))
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"]
+    ) is False
+    assert harness["manifest"].get_data_files(DEFAULT_PARTITION) == [rel]
+
+    # 3/10 = 30% >= 25% -> auto-compacts and reclaims deleted rows + tombstones.
+    harness["delta_index"].add_batch(pa.RecordBatch.from_pydict(
+        {"id": ["doc_2"], "_seq": [101]},
+        schema=build_delta_schema(schema),
+    ))
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"]
+    ) is True
+    [new_rel] = harness["manifest"].get_data_files(DEFAULT_PARTITION)
+    assert new_rel != rel
+    table = read_data_file(os.path.join(
+        harness["data_dir"], "partitions", DEFAULT_PARTITION, new_rel
+    ))
+    assert table.num_rows == 7
+    assert sorted(table.column("id").to_pylist()) == [f"doc_{i}" for i in range(3, 10)]
+
+
+def test_auto_compaction_drops_100_percent_deleted_segment(harness, schema):
+    rel = _write_data_file_with_records(
+        harness,
+        [(i + 1, f"doc_{i}", [0.1, 0.2], f"t{i}") for i in range(5)],
+        seq_min=1, seq_max=5,
+    )
+    abs_path = os.path.join(
+        harness["data_dir"], "partitions", DEFAULT_PARTITION, rel
+    )
+    harness["manifest"].save()
+
+    harness["delta_index"].add_batch(pa.RecordBatch.from_pydict(
+        {"id": [f"doc_{i}" for i in range(5)], "_seq": [50] * 5},
+        schema=build_delta_schema(schema),
+    ))
+
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"]
+    ) is True
+    assert harness["manifest"].get_data_files(DEFAULT_PARTITION) == []
+    assert not os.path.exists(abs_path)
+    assert len(harness["delta_index"]) == 0
+
+
+def test_auto_compaction_handles_over_budget_high_delete_file(
+    harness, schema, monkeypatch
+):
+    import milvus_lite.engine.compaction as comp_mod
+
+    monkeypatch.setattr(comp_mod, "MAX_SEGMENT_ROWS", 5)  # budget = 10
+    _write_data_file_with_records(
+        harness,
+        [(i + 1, f"doc_{i}", [0.1, 0.2], f"t{i}") for i in range(12)],
+        seq_min=1, seq_max=12,
+    )
+    harness["manifest"].save()
+
+    # Delete 4 of 12 rows (33.3% >= 25%) on a file exceeding 2*MAX_SEGMENT_ROWS.
+    harness["delta_index"].add_batch(pa.RecordBatch.from_pydict(
+        {"id": [f"doc_{i}" for i in range(4)], "_seq": [100] * 4},
+        schema=build_delta_schema(schema),
+    ))
+
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"]
+    ) is True
+    new_files = harness["manifest"].get_data_files(DEFAULT_PARTITION)
+    assert len(new_files) == 2  # 8 live rows split at MAX_SEGMENT_ROWS=5 -> [5, 3]
+    partition_dir = os.path.join(
+        harness["data_dir"], "partitions", DEFAULT_PARTITION
+    )
+    import pyarrow.parquet as pq
+    counts = sorted(
+        pq.ParquetFile(os.path.join(partition_dir, f)).metadata.num_rows
+        for f in new_files
+    )
+    assert counts == [3, 5]
+
+
+def test_manual_force_compaction_reclaims_subthreshold_and_merges_buckets(
+    harness, schema
+):
+    # Single file with 1/10 = 10% deleted (< 25%): auto skips, force compacts.
+    _write_data_file_with_records(
+        harness,
+        [(i + 1, f"doc_{i}", [0.1, 0.2], f"t{i}") for i in range(10)],
+        seq_min=1, seq_max=10,
+    )
+    harness["delta_index"].add_batch(pa.RecordBatch.from_pydict(
+        {"id": ["doc_0"], "_seq": [100]},
+        schema=build_delta_schema(schema),
+    ))
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"], force=False
+    ) is False
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"], force=True
+    ) is True
+    [reclaimed_rel] = harness["manifest"].get_data_files(DEFAULT_PARTITION)
+    assert read_data_file(os.path.join(
+        harness["data_dir"], "partitions", DEFAULT_PARTITION, reclaimed_rel
+    )).num_rows == 9
+
+    # Calling force=True on a single clean file is a no-op.
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"], force=True
+    ) is False
+
+    # Add a second clean file in the same size bucket -> force=True merges >= 2.
+    _write_data_file_with_records(
+        harness,
+        [(20 + i, f"extra_{i}", [0.2, 0.3], f"e{i}") for i in range(3)],
+        seq_min=20, seq_max=22,
+    )
+    assert harness["mgr"].maybe_compact(
+        DEFAULT_PARTITION, harness["manifest"], harness["delta_index"], force=True
+    ) is True
+    [merged_rel] = harness["manifest"].get_data_files(DEFAULT_PARTITION)
+    assert read_data_file(os.path.join(
+        harness["data_dir"], "partitions", DEFAULT_PARTITION, merged_rel
+    )).num_rows == 12

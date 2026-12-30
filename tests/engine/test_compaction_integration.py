@@ -314,3 +314,205 @@ def test_long_run_search_consistency(tmp_path, schema, monkeypatch):
     expected_ids = [f"doc_{live_idx[i]:05d}" for i in expected_top]
     assert actual_ids == expected_ids
     col.close()
+
+
+# ---------------------------------------------------------------------------
+# Delete reclamation on flush / reopen / Collection.compact() (#406)
+# ---------------------------------------------------------------------------
+
+def test_flush_and_reopen_reclaim_deleted_rows_under_min_files(
+    tmp_path, schema, monkeypatch
+):
+    """< 4 segments with >= 25% deleted rows compact on flush and on reopen,
+    reclaiming disk files and Segment cache RAM; < 25% waits until threshold."""
+    import pyarrow.parquet as pq
+    import milvus_lite.engine.compaction as comp_mod
+
+    data_dir = str(tmp_path / "d")
+    col = Collection("c", data_dir, schema)
+    col.insert([_rec(i) for i in range(10)])
+    col.flush()
+    col.insert([_rec(i) for i in range(10, 20)])
+    col.flush()
+    col._wait_for_bg()
+    assert len(col._manifest.get_data_files(DEFAULT_PARTITION)) == 2
+
+    # 2/10 = 20% in segment 1 (< 25%) -> NOT auto-compacted on flush.
+    col.delete([_rec(0)["id"], _rec(1)["id"]])
+    col.flush()
+    col._wait_for_bg()
+    assert sum(seg.num_rows for seg in col._segment_cache.values()) == 20
+
+    # Delete 1 more in segment 1 (30% >= 25%) -> segment 1 compacts on flush.
+    col.delete([_rec(2)["id"]])
+    col.flush()
+    col._wait_for_bg()
+    files = col._manifest.get_data_files(DEFAULT_PARTITION)
+    part_dir = os.path.join(data_dir, "partitions", DEFAULT_PARTITION)
+    pq_rows = sum(pq.ParquetFile(os.path.join(part_dir, f)).metadata.num_rows for f in files)
+    seg_rows = sum(seg.num_rows for seg in col._segment_cache.values())
+    assert pq_rows == 17
+    assert seg_rows == 17
+    assert col.num_entities == 17
+
+    # Simulate an existing uncompacted 50%-deleted segment before reopen.
+    monkeypatch.setattr(comp_mod, "COMPACTION_DELETE_RATIO_THRESHOLD", 0.99)
+    col.delete([_rec(i)["id"] for i in range(10, 15)])
+    col.flush()
+    col._wait_for_bg()
+    assert sum(seg.num_rows for seg in col._segment_cache.values()) == 17
+    col.close()
+
+    monkeypatch.setattr(comp_mod, "COMPACTION_DELETE_RATIO_THRESHOLD", 0.25)
+    col2 = Collection("c", data_dir, schema)
+    col2._wait_for_bg()
+    files2 = col2._manifest.get_data_files(DEFAULT_PARTITION)
+    pq_rows2 = sum(pq.ParquetFile(os.path.join(part_dir, f)).metadata.num_rows for f in files2)
+    seg_rows2 = sum(seg.num_rows for seg in col2._segment_cache.values())
+    assert pq_rows2 == 12
+    assert seg_rows2 == 12
+    assert col2.num_entities == 12
+    col2.close()
+
+
+def test_100_percent_deleted_segment_dropped_and_evicted(tmp_path, schema):
+    data_dir = str(tmp_path / "d")
+    col = Collection("c", data_dir, schema)
+    col.insert([_rec(i) for i in range(8)])
+    col.flush()
+    col._wait_for_bg()
+
+    col.delete([_rec(i)["id"] for i in range(8)])
+    col.flush()
+    col._wait_for_bg()
+
+    assert col._manifest.get_data_files(DEFAULT_PARTITION) == []
+    assert col._segment_cache == {}
+    assert len(col._delta_index) == 0
+    assert col.num_entities == 0
+    assert col.query("id != ''") == []
+    col.close()
+
+
+def test_collection_compact_reclaims_unflushed_and_subthreshold_deletes(
+    tmp_path, schema
+):
+    import pyarrow.parquet as pq
+    from milvus_lite.exceptions import PartitionNotFoundError
+
+    data_dir = str(tmp_path / "d")
+    col = Collection("c", data_dir, schema)
+    col.create_partition("p1")
+    col.insert([_rec(i) for i in range(10)])
+    col.flush()
+    col.insert([_rec(i, prefix="p1") for i in range(4)], partition_name="p1")
+    col.flush()
+    col._wait_for_bg()
+
+    # Un-flushed 10% delete in _default + unknown partition validation.
+    col.delete([_rec(0)["id"]])
+    with pytest.raises(PartitionNotFoundError):
+        col.compact(partition_name="missing_partition")
+
+    assert col.compact(partition_name=DEFAULT_PARTITION) is True
+
+    part_dir = os.path.join(data_dir, "partitions", DEFAULT_PARTITION)
+    files = col._manifest.get_data_files(DEFAULT_PARTITION)
+    assert len(files) == 1
+    assert pq.ParquetFile(os.path.join(part_dir, files[0])).metadata.num_rows == 9
+    assert col._segment_cache[(DEFAULT_PARTITION, files[0])].num_rows == 9
+    assert col.get([_rec(0)["id"]]) == []
+    assert len(col.get([_rec(1)["id"]])) == 1
+    assert len(col.query("id != ''", partition_names=["p1"])) == 4
+    col.close()
+
+
+def test_compact_preserves_indexes_and_snapshot_pinned_segments(tmp_path):
+    from milvus_lite.db import MilvusLite
+    from milvus_lite.schema.types import Function, FunctionType
+
+    db = MilvusLite(str(tmp_path / "db"))
+    idx_schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="tag", dtype=DataType.VARCHAR, max_length=32),
+    ])
+    col = db.create_collection("indexed", idx_schema)
+    col.create_index("vec", {"metric_type": "L2", "index_type": "FLAT"})
+    col.create_index("tag", {"index_type": "INVERTED"})
+    col.load()
+
+    col.insert([
+        {"id": i, "vec": [float(i), 0.0], "tag": "keep" if i % 2 == 0 else "drop"}
+        for i in range(10)
+    ])
+    col.flush()
+    col._wait_for_bg()
+
+    [orig_rel] = col._manifest.get_data_files(DEFAULT_PARTITION)
+    orig_abs = os.path.join(col.data_dir, "partitions", DEFAULT_PARTITION, orig_rel)
+    db.create_snapshot("indexed", "snap1")
+
+    # Delete 1 row (10% < 25%, un-flushed) and manually compact.
+    col.delete([1])
+    assert col.compact() is True
+
+    # Snapshot-pinned original segment remains on disk while live manifest moved on.
+    assert os.path.exists(orig_abs)
+    [new_rel] = col._manifest.get_data_files(DEFAULT_PARTITION)
+    assert new_rel != orig_rel
+    seg = col._segment_cache[(DEFAULT_PARTITION, new_rel)]
+    assert seg.num_rows == 9
+    assert "vec" in seg.indexes
+    assert "tag" in seg.scalar_indexes
+
+    hits = col.search([[2.0, 0.0]], top_k=2, metric_type="L2", expr="tag == 'keep'")
+    assert [h["id"] for h in hits[0]] == [2, 0] or hits[0][0]["id"] == 2
+    assert col.get([1]) == []
+    assert len(col.query("tag == 'drop'")) == 4
+
+    # BM25 sparse index collection preserves BM25 search after compact().
+    bm25_schema = CollectionSchema(
+        fields=[
+            FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+            FieldSchema(
+                name="text",
+                dtype=DataType.VARCHAR,
+                max_length=256,
+                enable_analyzer=True,
+            ),
+            FieldSchema(
+                name="sparse",
+                dtype=DataType.SPARSE_FLOAT_VECTOR,
+                is_function_output=True,
+            ),
+        ],
+        functions=[
+            Function(
+                name="bm25_fn",
+                function_type=FunctionType.BM25,
+                input_field_names=["text"],
+                output_field_names=["sparse"],
+            )
+        ],
+    )
+    bm25_col = db.create_collection("bm25_col", bm25_schema)
+    bm25_col.create_index(
+        "sparse",
+        {"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "BM25"},
+    )
+    bm25_col.load()
+    bm25_col.insert([
+        {"id": 1, "text": "milvus vector database"},
+        {"id": 2, "text": "milvus deleted document"},
+        {"id": 3, "text": "parquet storage compaction"},
+    ])
+    bm25_col.flush()
+    bm25_col.delete([2])
+    assert bm25_col.compact() is True
+    [bm25_rel] = bm25_col._manifest.get_data_files(DEFAULT_PARTITION)
+    assert bm25_col._segment_cache[(DEFAULT_PARTITION, bm25_rel)].num_rows == 2
+    bm25_hits = bm25_col.search(["milvus"], top_k=5, anns_field="sparse")
+    assert [h["id"] for h in bm25_hits[0]] == [1]
+
+    db.close()
