@@ -161,12 +161,19 @@ def execute_search_with_index(
         set(partition_names) if partition_names else None
     )
 
-    # In-scope segments (skip empty + partition-filtered).
+    # Only selected partitions contribute candidates, but a newer version
+    # in any partition must hide an older vector before local top-k.
+    segments = tuple(segments)
     in_scope_segments: List["Segment"] = [
         s for s in segments
         if s.num_rows > 0
         and (partition_filter is None or s.partition in partition_filter)
     ]
+
+    # Pin the live keys and the filtered candidates to the same snapshot.
+    check_other_partitions = partition_filter is not None and bool(in_scope_segments)
+    if check_other_partitions:
+        memtable = memtable.frozen_copy()
 
     # Memtable arrays (records deferred — only refs stored).
     mt_pks, mt_seqs, mt_vecs, mt_row_refs, mt_table = memtable.to_search_snapshot(
@@ -194,6 +201,20 @@ def execute_search_with_index(
         _update_max_seqs(list(seg.pks), seg.seqs)
     if mt_pks:
         _update_max_seqs(mt_pks, mt_seqs)
+
+    # Only overlapping keys can invalidate a candidate. Do not load vectors
+    # or add unrelated keys from excluded partitions to the dedup map.
+    if partition_filter is not None:
+        for seg in segments:
+            if seg.partition in partition_filter:
+                continue
+            for pk, seq in zip(seg.pks, seg.seqs):
+                if pk in global_max_seqs and int(seq) > global_max_seqs[pk]:
+                    global_max_seqs[pk] = int(seq)
+    if check_other_partitions:
+        for pk, (_, _, seq) in memtable.pk_index_snapshot():
+            if pk in global_max_seqs and seq > global_max_seqs[pk]:
+                global_max_seqs[pk] = seq
 
     # ── 2. optional per-source filter masks (Phase 8) ───────────
     seg_filter_masks: Dict[int, np.ndarray] = {}
