@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
@@ -132,9 +133,23 @@ class ScalarInvertedIndex:
             return ~self.null_mask
         raise ValueError(f"unsupported scalar predicate op: {op!r}")
 
+    def _normalize_literal(self, value: Any, op: str) -> Any:
+        if isinstance(value, float) and self.dtype in (
+            DataType.INT8, DataType.INT16, DataType.INT32, DataType.INT64,
+        ):
+            # Keep the search key integral without truncating toward zero.
+            # For example, n < 1.5 means n < 2, and n <= -1.5 means n <= -2.
+            if op in ("<", ">="):
+                return math.ceil(value)
+            if op in ("<=", ">"):
+                return math.floor(value)
+            if not value.is_integer():
+                return None
+        return _normalize_value(value, self.dtype)
+
     def _eq(self, value: Any) -> np.ndarray:
         mask = np.zeros(self.row_count, dtype=bool)
-        normalized = _normalize_value(value, self.dtype)
+        normalized = self._normalize_literal(value, "==")
         if normalized is None:
             return mask
         rows = self.value_to_rows.get(normalized)
@@ -145,7 +160,7 @@ class ScalarInvertedIndex:
     def _in(self, values: tuple[Any, ...]) -> np.ndarray:
         mask = np.zeros(self.row_count, dtype=bool)
         for value in values:
-            normalized = _normalize_value(value, self.dtype)
+            normalized = self._normalize_literal(value, "in")
             if normalized is None:
                 continue
             rows = self.value_to_rows.get(normalized)
@@ -155,7 +170,7 @@ class ScalarInvertedIndex:
 
     def _range(self, op: str, value: Any) -> np.ndarray:
         mask = np.zeros(self.row_count, dtype=bool)
-        normalized = _normalize_value(value, self.dtype)
+        normalized = self._normalize_literal(value, op)
         if normalized is None or self.sorted_values.size == 0:
             return mask
         if op == "<":

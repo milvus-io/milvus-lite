@@ -39,6 +39,38 @@ def _index_files(data_dir, partition="_default"):
     return sorted(os.listdir(index_dir))
 
 
+@pytest.mark.parametrize("dtype", [DataType.INT8, DataType.INT16, DataType.INT32, DataType.INT64])
+def test_integer_index_fractional_filters(tmp_path, dtype):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="n", dtype=dtype, nullable=True),
+    ])
+    col = Collection("items", str(tmp_path), schema)
+    try:
+        col.insert([
+            {"id": i, "vec": [1, 0], "n": n}
+            for i, n in enumerate([-2, -1, 0, 1, 2, None])
+        ])
+        col.flush()
+        col.create_index("n", {"index_type": "INVERTED"})
+        col.load()
+
+        for expr, expected in [
+            ("n == 1.5", []),
+            ("n != -1.5", [0, 1, 2, 3, 4]),
+            ("n < 1.5", [0, 1, 2, 3]),
+            ("n <= -1.5", [0]),
+            ("n > -1.5", [1, 2, 3, 4]),
+            ("1.5 <= n", [4]),
+            ("n in [1.5, 2.0]", [4]),
+            ("n not in [-1.5, 0.0]", [0, 1, 3, 4]),
+        ]:
+            assert sorted(_ids(col.query(expr, output_fields=["id"]))) == expected
+    finally:
+        col.close()
+
+
 def test_scalar_index_query_matches_scan(tmp_path):
     scan = Collection("scan", str(tmp_path / "scan"), _schema())
     indexed = Collection("indexed", str(tmp_path / "indexed"), _schema())
