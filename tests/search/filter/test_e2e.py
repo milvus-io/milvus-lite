@@ -199,6 +199,32 @@ def test_differential_arrow_python(expr_str, sample_table, schema):
     )
 
 
+@pytest.mark.parametrize(
+    "dtype, arrow_type, x, y, expr",
+    [
+        (DataType.INT8, pa.int8(), 100, 30, "x + y > 0"),
+        (DataType.INT16, pa.int16(), -30000, 5000, "x - y < 0"),
+        (DataType.INT32, pa.int32(), 50000, 50000, "x * y > 0"),
+        (DataType.INT64, pa.int64(), 2**63 - 1, 1, "x + y > 0"),
+    ],
+)
+def test_integer_arithmetic_overflow(dtype, arrow_type, x, y, expr):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="x", dtype=dtype, nullable=True),
+        FieldSchema(name="y", dtype=dtype),
+    ])
+    table = pa.table({
+        "x": pa.array([x, 2, None], type=arrow_type),
+        "y": pa.array([y, 3, 1], type=arrow_type),
+    })
+    compiled = compile_str(expr, schema)
+    expected = evaluate_python(force_python(compiled), table)
+    assert expected.to_pylist() == [True, True, False]
+    assert evaluate_arrow(compiled, table).equals(expected)
+
+
 # ===========================================================================
 # Specific result-value tests (no differential — assert exact rows)
 # ===========================================================================
