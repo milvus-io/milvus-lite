@@ -1234,6 +1234,8 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                     expr=parsed["expr"],
                     output_fields=route_output_fields,
                     anns_field=parsed.get("anns_field"),
+                    radius=parsed.get("radius"),
+                    range_filter=parsed.get("range_filter"),
                     ranker=sub_ranker,
                     timezone=route_timezone,
                     search_params=parsed.get("search_params"),
