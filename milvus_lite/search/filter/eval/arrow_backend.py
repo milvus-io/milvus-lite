@@ -60,6 +60,16 @@ _ARITH_KERNELS = {
     "/": pc.divide,
 }
 
+_INTEGER_KERNELS = {
+    "+": pc.add_checked,
+    "-": pc.subtract_checked,
+    "*": pc.multiply_checked,
+}
+
+
+class _IntegerOverflow(ArithmeticError):
+    """An integer intermediate cannot be represented in the Arrow result type."""
+
 
 def evaluate_arrow(
     compiled: "CompiledExpr",
@@ -73,7 +83,14 @@ def evaluate_arrow(
     if isinstance(data, pa.RecordBatch):
         data = pa.Table.from_batches([data])
 
-    result = _eval(compiled.ast, data)
+    try:
+        result = _eval(compiled.ast, data)
+    except _IntegerOverflow:
+        # Re-evaluate this batch with Python integers before any wrapped
+        # intermediate can change the result of a comparison.
+        from milvus_lite.search.filter.eval.python_backend import evaluate_python
+
+        return evaluate_python(compiled, data)
 
     # Top-level result must be boolean.
     if isinstance(result, pa.Scalar):
@@ -178,6 +195,14 @@ def _eval(node, table):
     if isinstance(node, ArithOp):
         left = _eval(node.left, table)
         right = _eval(node.right, table)
+        if (node.op in _INTEGER_KERNELS
+                and pa.types.is_integer(left.type)
+                and pa.types.is_integer(right.type)):
+            try:
+                return _INTEGER_KERNELS[node.op](left, right)
+            except pa.ArrowInvalid as exc:
+                raise _IntegerOverflow from exc
+
         # Match Python's `/` semantics: int / int → float (not floor div).
         # pc.divide on two int columns does integer division by default,
         # which differs from python_backend (operator.truediv) and from
