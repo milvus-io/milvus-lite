@@ -500,6 +500,21 @@ def test_hybrid_rrf_dense_bm25(milvus_client):
     milvus_client.drop_collection(name)
 
 
+def test_hybrid_range_applies_before_fusion(milvus_client):
+    name = _create_hybrid_collection(milvus_client, "hybrid_range")
+    requests = [
+        AnnSearchRequest(
+            data=[[1.0, 0.0, 0.0, 0.0]], anns_field="dense",
+            param={"params": {"radius": 0.5, "range_filter": 0.9}}, limit=5,
+        ),
+        AnnSearchRequest(data=["java"], anns_field="bm25_emb", param={}, limit=5),
+    ]
+    [hits] = milvus_client.hybrid_search(
+        name, reqs=requests, ranker=RRFRanker(), limit=5,
+    )
+    assert {hit["id"] for hit in hits} == {2, 5}
+
+
 def test_hybrid_output_fields(milvus_client):
     """Hybrid search returns requested output fields."""
     name = _create_hybrid_collection(milvus_client, "hybrid_of")
