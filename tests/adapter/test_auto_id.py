@@ -17,6 +17,8 @@ import pytest
 
 from pymilvus import DataType, MilvusClient
 
+from milvus_lite.exceptions import PartitionNotFoundError, SchemaValidationError
+
 
 # ---------------------------------------------------------------------------
 # Engine-level tests
@@ -111,6 +113,35 @@ class TestAutoIdEngine:
             results = col.get(pks)
             assert len(results) == 1
             assert results[0]["id"] == pks[0]
+
+    @pytest.mark.parametrize("flush", [False, True])
+    def test_rejected_insert_does_not_cause_id_reuse_after_reopen(self, flush):
+        """A rejected insert must not make a reopened collection reuse IDs."""
+        def rows(prefix, n):
+            return [{"vec": [1, 0, 0, 0], "label": f"{prefix}{i}"} for i in range(n)]
+
+        with tempfile.TemporaryDirectory() as d:
+            with closing(self._make_collection(d)) as col:
+                rejected = rows("retry", 10)
+                rejected[-1]["vec"] = [1, 0]  # wrong dimension
+                with pytest.raises(SchemaValidationError):
+                    col.insert(rejected)
+                with pytest.raises(PartitionNotFoundError):
+                    col.insert(rows("lost", 10), partition_name="missing")
+                old_pks = col.insert(rows("old", 5))
+                # The rejected records must not keep the IDs they were offered.
+                rejected[-1]["vec"] = [1, 0, 0, 0]
+                old_pks += col.insert(rejected)
+                if flush:
+                    col.flush()
+
+            with closing(self._make_collection(d)) as col:
+                new_pks = col.insert(rows("new", 30))
+                assert not set(old_pks) & set(new_pks)
+                assert [r["label"] for r in col.get(old_pks)] == (
+                    [f"old{i}" for i in range(5)] + [f"retry{i}" for i in range(10)]
+                )
+                assert col.num_entities == 45
 
     def test_auto_id_only_on_int64(self):
         """auto_id on VARCHAR pk raises error."""
