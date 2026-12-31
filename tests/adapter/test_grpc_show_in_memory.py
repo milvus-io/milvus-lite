@@ -5,12 +5,23 @@ import pytest
 from pymilvus import DataType, MilvusClient
 from pymilvus.grpc_gen import milvus_pb2, milvus_pb2_grpc
 
+from milvus_lite.adapter.grpc.server import start_server_in_thread
+from milvus_lite.db import MilvusLite
+from milvus_lite.schema.types import CollectionSchema, DataType as LiteDataType, FieldSchema
+
 
 def _make_schema():
     schema = MilvusClient.create_schema(auto_id=False)
     schema.add_field("id", DataType.INT64, is_primary=True)
     schema.add_field("vec", DataType.FLOAT_VECTOR, dim=4)
     return schema
+
+
+def _make_lite_schema():
+    return CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=LiteDataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=LiteDataType.FLOAT_VECTOR, dim=4),
+    ])
 
 
 def _make_index_params(client):
@@ -142,3 +153,32 @@ def test_show_partitions_in_memory_filters_requested_names(
 
     assert list(response.partition_names) == ["p2"]
     assert list(response.inMemory_percentages) == [100]
+
+
+def test_show_collections_does_not_open_collections(tmp_path):
+    data_dir = str(tmp_path / "data")
+    with MilvusLite(data_dir) as db:
+        for name in ("indexed", "plain"):
+            db.create_collection(name, _make_lite_schema())
+        db.get_collection("indexed").create_index(
+            "vec", {"index_type": "BRUTE_FORCE", "metric_type": "L2", "params": {}}
+        )
+
+    server, db, port = start_server_in_thread(data_dir)
+    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+    try:
+        stub = milvus_pb2_grpc.MilvusServiceStub(channel)
+        request = milvus_pb2.ShowCollectionsRequest()
+        response = stub.ShowCollections(request)
+
+        assert list(response.collection_names) == ["indexed", "plain"]
+        assert list(response.inMemory_percentages) == [0, 100]
+        assert db._collections == {}
+
+        for name in ("indexed", "plain"):
+            db.get_collection(name)
+        assert stub.ShowCollections(request) == response
+    finally:
+        channel.close()
+        server.stop(grace=2)
+        db.close()

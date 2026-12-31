@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Dict, Iterator, List, Optional
 
-from milvus_lite.engine.collection import Collection
+from milvus_lite.engine.collection import Collection, initial_load_state
 from milvus_lite.exceptions import (
     CollectionAlreadyExistsError,
     CollectionNotFoundError,
@@ -267,6 +267,27 @@ class MilvusLite:
             name, col_dir, schema, database_properties=self._database_properties(database_name)
         )
         return self._register(database_name, col)
+
+    @_locked
+    def get_load_state(
+        self,
+        name: str,
+        database_name: str = DEFAULT_DATABASE_NAME,
+    ) -> str:
+        """Return a Collection's load state ("loaded" / "loading" / "released").
+
+        A Collection that is not open yet stays closed: opening one loads its
+        segments and starts a worker thread, so its state comes from the
+        manifest instead."""
+        key = self._collection_key(database_name, name, read_only=True)
+        col = self._collections.get(key)
+        if col is not None:
+            return col.load_state
+        if not self._exists(*key):
+            raise CollectionNotFoundError(f"collection {key[1]!r} does not exist")
+        # The registry lock keeps a drop, rename or restore from starting here.
+        manifest = Manifest.load(self._collection_dir(key[1], key[0]))
+        return initial_load_state(manifest.index_specs)
 
     def drop_collection(
         self,

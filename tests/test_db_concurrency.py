@@ -44,6 +44,19 @@ def test_cold_open(tmp_path, schema):
         assert len(calls) == 1
 
 
+def test_load_state_waits_for_catalog_change(tmp_path, schema):
+    with MilvusLite(str(tmp_path)) as db:
+        db.create_collection("docs", schema)
+    with MilvusLite(str(tmp_path)) as db:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with db._collection_operation("default", "docs", replace_source=True):
+                state = pool.submit(db.get_load_state, "docs")
+                with pytest.raises(TimeoutError):
+                    state.result(timeout=0.3)
+            assert state.result(timeout=10) == "loaded"
+        assert db._collections == {}
+
+
 def test_duplicate_create(tmp_path, schema):
     with MilvusLite(str(tmp_path)) as db:
         def create(_):
