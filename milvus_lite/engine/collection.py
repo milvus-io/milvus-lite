@@ -85,7 +85,7 @@ from milvus_lite.schema.validation import (
 from milvus_lite.storage.paths import normalize_rel_path, persisted_rel_path
 from milvus_lite.schema.timestamptz import validate_timezone_name
 from milvus_lite.search.assembler import assemble_candidates, segment_pk_page
-from milvus_lite.search.distance import SUPPORTED_METRICS
+from milvus_lite.search.distance import SUPPORTED_METRICS, milvus_distance
 from milvus_lite.search.executor import execute_search
 from milvus_lite.search.executor_indexed import execute_search_with_index
 from milvus_lite.storage.manifest import Manifest
@@ -900,6 +900,7 @@ class Collection:
                     record, self._schema, search_projection_plan
                 ),
                 search_params=search_params,
+                range_filter=range_filter,
             )
 
         # Apply range filter (before group_by)
@@ -2540,7 +2541,7 @@ def _apply_range_filter(
     for query_hits in results:
         filtered = []
         for hit in query_hits:
-            d = _internal_distance_to_milvus_distance(hit["distance"], metric)
+            d = milvus_distance(hit["distance"], metric)
             if metric in {"IP", "COSINE"}:
                 if radius is not None and not (d > radius):
                     continue
@@ -2565,17 +2566,6 @@ def _convert_hits_to_milvus_distances(
 
     for hits in results:
         for hit in hits:
-            hit["distance"] = _internal_distance_to_milvus_distance(
+            hit["distance"] = milvus_distance(
                 hit["distance"], metric,
             )
-
-
-def _internal_distance_to_milvus_distance(distance: float, metric_type: str) -> float:
-    """Map the engine's smaller-is-better distance to Milvus public semantics."""
-    if metric_type == "COSINE":
-        return 1.0 - distance
-    if metric_type == "IP":
-        return -distance
-    if metric_type == "L2":
-        return distance * distance
-    return distance
