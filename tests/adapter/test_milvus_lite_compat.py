@@ -5,6 +5,8 @@ our ServerManager, and perform basic CRUD operations.
 """
 
 import tempfile
+import threading
+import time
 import os
 
 import pytest
@@ -14,6 +16,8 @@ pymilvus = pytest.importorskip("pymilvus")
 pytest.importorskip("grpc")
 
 from pymilvus import MilvusClient, DataType
+from milvus_lite.adapter.grpc.servicer import MilvusServicer
+from milvus_lite.exceptions import DataDirFormatError
 from milvus_lite.server_manager import ServerManager
 
 
@@ -62,9 +66,52 @@ class TestServerManager:
             mgr.release_server(db_path)
             assert os.path.abspath(db_path) not in mgr._servers
 
+    def test_release_server_waits_for_in_flight_request(self, monkeypatch):
+        entered = threading.Event()
+        events = []
+        original = MilvusServicer.ShowCollections
+
+        def slow_show_collections(self, request, context):
+            entered.set()
+            time.sleep(0.5)
+            response = original(self, request, context)
+            events.append("request finished")
+            return response
+
+        monkeypatch.setattr(MilvusServicer, "ShowCollections", slow_show_collections)
+        mgr = ServerManager()
+        with tempfile.TemporaryDirectory() as d:
+            db_path = os.path.join(d, "test.db")
+            client = MilvusClient(uri=mgr.start_and_get_uri(db_path))
+            db = mgr._servers[os.path.abspath(db_path)][1]
+            close = db.close
+
+            def recording_close():
+                events.append("db closed")
+                close()
+
+            monkeypatch.setattr(db, "close", recording_close)
+            request = threading.Thread(target=client.list_collections)
+            try:
+                request.start()
+                assert entered.wait(timeout=10)
+                mgr.release_server(db_path)
+            finally:
+                request.join(timeout=10)
+                client.close()
+                mgr.release_all()
+
+            assert events == ["request finished", "db closed"]
+
 
 class TestPymilvusIntegration:
     """End-to-end: pymilvus MilvusClient → .db path → our engine."""
+
+    def test_client_explains_legacy_db_file(self, tmp_path):
+        db_file = tmp_path / "legacy.db"
+        db_file.write_bytes(b"SQLite format 3\x00")
+        with pytest.raises(DataDirFormatError, match="stores a database as a directory"):
+            MilvusClient(str(db_file))
 
     def test_full_lifecycle_via_server_manager(self):
         """Manually start server and connect pymilvus to it."""

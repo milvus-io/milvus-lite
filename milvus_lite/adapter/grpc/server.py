@@ -81,7 +81,7 @@ def run_server(
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:
-        server.stop(grace=5)
+        server.stop(grace=5).wait()
         db.close()
 
 

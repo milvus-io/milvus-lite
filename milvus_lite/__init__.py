@@ -21,6 +21,7 @@ from milvus_lite.exceptions import (
     CollectionAlreadyExistsError,
     CollectionNotFoundError,
     CollectionNotLoadedError,
+    DataDirFormatError,
     DataDirLockedError,
     DefaultPartitionError,
     IndexAlreadyExistsError,
@@ -66,6 +67,7 @@ __all__ = [
     "DefaultPartitionError",
     "WALCorruptedError",
     "ManifestCorruptedError",
+    "DataDirFormatError",
     "DataDirLockedError",
     # Phase 9 index exceptions
     "CollectionNotLoadedError",

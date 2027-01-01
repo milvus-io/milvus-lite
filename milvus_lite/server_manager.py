@@ -22,6 +22,8 @@ import os
 import threading
 from typing import Dict, Optional, Tuple
 
+from milvus_lite.exceptions import DataDirFormatError
+
 logger = logging.getLogger(__name__)
 
 
@@ -47,6 +49,10 @@ class ServerManager:
 
         Returns:
             ``http://127.0.0.1:{port}`` on success, None on failure
+
+        Raises:
+            DataDirFormatError: ``path`` is a file. pymilvus turns None into
+                a generic error, which would hide the explanation.
         """
         abs_path = os.path.abspath(path)
 
@@ -79,6 +85,8 @@ class ServerManager:
             )
             return f"http://127.0.0.1:{port}"
 
+        except DataDirFormatError:
+            raise
         except Exception:
             logger.exception("Failed to start MilvusLite server for %s", abs_path)
             return None
@@ -91,7 +99,9 @@ class ServerManager:
         if entry:
             server, db, port = entry
             try:
-                server.stop(grace=2)
+                # stop() only starts the shutdown. The timeout covers a forked
+                # child, where no gRPC thread is left to finish it.
+                server.stop(grace=2).wait(timeout=3)
             except Exception:
                 pass
             try:
