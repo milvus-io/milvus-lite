@@ -26,6 +26,17 @@ METRIC_IP = "IP"
 SUPPORTED_METRICS = (METRIC_COSINE, METRIC_L2, METRIC_IP)
 
 
+def milvus_distance(distance: float | np.ndarray, metric_type: str) -> float | np.ndarray:
+    """Map internal distances to public scores for range checks and output."""
+    if metric_type == METRIC_COSINE:
+        return 1.0 - distance
+    if metric_type == METRIC_IP:
+        return -distance
+    if metric_type == METRIC_L2:
+        return distance * distance
+    return distance
+
+
 # ---------------------------------------------------------------------------
 # Cosine
 # ---------------------------------------------------------------------------

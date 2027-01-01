@@ -43,6 +43,41 @@ class TestRangeSearchEngine:
         ])
         return col
 
+    @pytest.mark.parametrize("sealed", [False, True])
+    def test_l2_range_before_top_k(self, tmp_path, sealed):
+        """The sixth neighbor can be the first one inside the range."""
+        with closing(self._make_collection(str(tmp_path))) as col:
+            col.upsert([
+                {"id": i, "vec": [float(i), 0.0, 0.0, 0.0]}
+                for i in range(1, 7)
+            ])
+            if sealed:
+                col.flush()
+                col.create_index("vec", {"index_type": "FLAT", "metric_type": "L2"})
+                col.load()
+
+            for k in (1, 2):
+                hits = col.search(
+                    query_vectors=[[x, 0.0, 0.0, 0.0] for x in (0.0, 7.0, 3.0)],
+                    top_k=k, metric_type="L2", range_filter=36.0, radius=49.0,
+                )
+                assert [[h["id"] for h in row] for row in hits] == [[6], [1], []]
+
+    @pytest.mark.parametrize("metric", ["IP", "COSINE"])
+    def test_similarity_range_before_top_k(self, tmp_path, metric):
+        """Apply the inclusive score bound after the scalar mask, before offset."""
+        with closing(self._make_collection(str(tmp_path))) as col:
+            col.insert([
+                {"id": i, "vec": [1.0, 0.0, 0.0, 0.0]}
+                for i in range(6, 16)
+            ])
+            hits = col.search(
+                query_vectors=[[1.0, 0.0, 0.0, 0.0]], expr="id != 4",
+                top_k=1, offset=1, metric_type=metric, range_filter=0.0,
+            )
+            # id=3 (score 0) and id=5 (score -1) qualify. Skip id=3.
+            assert [h["id"] for h in hits[0]] == [5]
+
     def test_range_both_bounds(self):
         """COSINE range keeps radius < score <= range_filter."""
         with tempfile.TemporaryDirectory() as d, closing(

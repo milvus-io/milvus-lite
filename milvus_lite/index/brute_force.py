@@ -28,7 +28,7 @@ from typing import Optional, Tuple
 import numpy as np
 
 from milvus_lite.index.protocol import VectorIndex
-from milvus_lite.search.distance import compute_distances
+from milvus_lite.search.distance import compute_distances, milvus_distance
 
 
 class BruteForceIndex(VectorIndex):
@@ -75,6 +75,8 @@ class BruteForceIndex(VectorIndex):
         top_k: int,
         valid_mask: Optional[np.ndarray] = None,
         params: Optional[dict] = None,  # noqa: ARG002 — protocol contract
+        *,
+        range_filter: Optional[float] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Top-k nearest neighbors per query, NumPy brute force.
 
@@ -115,7 +117,6 @@ class BruteForceIndex(VectorIndex):
             return result_ids, result_dists
 
         valid_vectors = self._vectors[valid_indices]
-        effective_k = min(top_k, valid_indices.size)
 
         # compute_distances supports batch (nq, dim) → (nq, n) layout.
         all_dists = compute_distances(queries, valid_vectors, self.metric)
@@ -125,14 +126,24 @@ class BruteForceIndex(VectorIndex):
 
         for q in range(nq):
             dists = all_dists[q]
-            if effective_k < valid_indices.size:
+            row_ids = valid_indices
+            if range_filter is not None:
+                # An arbitrary number of nearest rows can be too close. Exclude
+                # them before top-k, using the same precision as the final check.
+                scores = milvus_distance(dists.astype(np.float64), self.metric)
+                keep = scores >= range_filter if self.metric == "L2" else scores <= range_filter
+                row_ids = valid_indices[keep]
+                dists = dists[keep]
+
+            effective_k = min(top_k, row_ids.size)
+            if effective_k < row_ids.size:
                 part = np.argpartition(dists, effective_k - 1)[:effective_k]
                 order = part[np.argsort(dists[part])]
             else:
                 order = np.argsort(dists)
 
             for j, local_idx in enumerate(order[:effective_k]):
-                result_ids[q, j] = valid_indices[int(local_idx)]
+                result_ids[q, j] = row_ids[int(local_idx)]
                 result_dists[q, j] = float(dists[int(local_idx)])
 
         return result_ids, result_dists

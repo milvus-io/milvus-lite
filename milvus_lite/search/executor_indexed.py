@@ -121,6 +121,7 @@ def execute_search_with_index(
     indexed_filter_plan: Optional["IndexedFilterPlan"] = None,
     project_record_fn: Optional[Callable[[dict], dict]] = None,
     search_params: Optional[Dict[str, Any]] = None,
+    range_filter: Optional[float] = None,
 ) -> List[List[dict]]:
     """Per-source recall + global merge search path.
 
@@ -141,6 +142,7 @@ def execute_search_with_index(
         search_params: optional engine-side ANN tuning params (e.g.
             ``{"ef": 128}`` for HNSW, ``{"nprobe": 16}`` for IVF), forwarded
             to each segment's VectorIndex.search. None = index defaults.
+        range_filter: inclusive inner bound in public score units for exact scans.
 
     Returns:
         nq lists of up to top_k result dicts of shape
@@ -273,9 +275,14 @@ def execute_search_with_index(
             # Preserve exact search when top_k covers every valid row (#369).
             if index is None or n_valid <= top_k:
                 index = BruteForceIndex.build(vectors, metric_type)
-            local_ids, dists = index.search(
-                query_vectors, top_k, valid_mask=mask, params=search_params,
-            )
+            if isinstance(index, BruteForceIndex):
+                local_ids, dists = index.search(
+                    query_vectors, top_k, valid_mask=mask, range_filter=range_filter,
+                )
+            else:
+                local_ids, dists = index.search(
+                    query_vectors, top_k, valid_mask=mask, params=search_params,
+                )
         for q in range(nq):
             for j in range(top_k):
                 lid = int(local_ids[q, j])
