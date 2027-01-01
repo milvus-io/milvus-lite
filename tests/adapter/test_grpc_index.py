@@ -8,6 +8,10 @@ Skipped automatically when pymilvus / grpcio is not installed.
 
 import pytest
 from pymilvus import DataType, MilvusClient
+from pymilvus.grpc_gen import common_pb2
+
+from milvus_lite.adapter.grpc.translators.index import kv_pairs_to_index_params_dict
+from milvus_lite.exceptions import SchemaValidationError
 
 
 def _make_schema():
@@ -68,6 +72,42 @@ def test_create_index_hnsw(milvus_client):
     milvus_client.create_index("demo", _hnsw_params(milvus_client))
     desc = milvus_client.describe_index("demo", "vec")
     assert desc["index_type"] == "HNSW"
+
+
+def test_create_index_hnsw_build_params_round_trip(milvus_client):
+    milvus_client.create_collection("demo", schema=_make_schema())
+    idx = milvus_client.prepare_index_params()
+    idx.add_index(
+        field_name="vec",
+        index_type="HNSW",
+        metric_type="COSINE",
+        params={"M": 32, "efConstruction": 240},
+    )
+    milvus_client.create_index("demo", idx)
+    desc = milvus_client.describe_index("demo", "vec")
+    assert desc["params"] == {"M": 32, "efConstruction": 240}
+
+
+def test_nested_hnsw_build_params_take_precedence():
+    pairs = [
+        common_pb2.KeyValuePair(key="index_type", value="HNSW_SQ"),
+        common_pb2.KeyValuePair(key="params", value='{"M": 24}'),
+        common_pb2.KeyValuePair(key="M", value="32"),
+        common_pb2.KeyValuePair(key="efConstruction", value="240"),
+        common_pb2.KeyValuePair(key="mmap.enabled", value="true"),
+    ]
+    assert kv_pairs_to_index_params_dict(pairs)["params"] == {
+        "M": 24, "efConstruction": 240,
+    }
+
+
+def test_invalid_flat_hnsw_build_param():
+    pairs = [
+        common_pb2.KeyValuePair(key="index_type", value="HNSW"),
+        common_pb2.KeyValuePair(key="M", value="invalid"),
+    ]
+    with pytest.raises(SchemaValidationError, match="M"):
+        kv_pairs_to_index_params_dict(pairs)
 
 
 def test_create_index_brute_force(milvus_client):
