@@ -5,6 +5,8 @@ from __future__ import annotations
 import heapq
 import json
 
+import numpy as np
+
 from milvus_lite.index.sparse_common import empty_results, validate_mask
 from milvus_lite.schema.sparse import normalize_sparse_vector
 
@@ -33,7 +35,10 @@ class SparseIpIndex:
         queries = [normalize_sparse_vector(query) for query in query_sparse_vectors]
         return self._search_prepared(queries, top_k, valid_mask=valid_mask)
 
-    def _search_prepared(self, queries: list[dict[int, float]], top_k: int, valid_mask=None):
+    def _search_prepared(
+        self, queries: list[dict[int, float]], top_k: int, valid_mask=None,
+        range_filter: float | None = None,
+    ):
         """Score read-only, validated float32 queries prepared once by Collection.
 
         Standalone callers use search(). Mask and top-k checks remain enabled
@@ -49,7 +54,15 @@ class SparseIpIndex:
                 for local_id, weight in self._posting_lists.get(dimension, ()):
                     if mask is None or mask[local_id]:
                         scores[local_id] = scores.get(local_id, 0.0) + query_weight * weight
-            best = heapq.nlargest(top_k, scores.items(), key=lambda item: item[1])
+            candidates = scores.items()
+            if range_filter is not None:
+                # Any number of higher scores can precede the first in-range hit.
+                # Compare in the same float32 precision as the returned distances.
+                candidates = (
+                    item for item in scores.items()
+                    if float(np.float32(item[1])) <= range_filter
+                )
+            best = heapq.nlargest(top_k, candidates, key=lambda item: item[1])
             for rank, (local_id, score) in enumerate(best):
                 ids[qi, rank] = local_id
                 distances[qi, rank] = -score

@@ -25,11 +25,14 @@ def sparse_index_matches(index, metric_type: str, params: dict) -> bool:
     )
 
 
-def _search_prepared_sparse_index(index, queries, top_k, valid_mask=None):
+def _search_prepared_sparse_index(index, queries, top_k, valid_mask=None, range_filter=None):
     """Engine-only dispatch for queries produced by Collection._prepare_sparse_queries.
 
     IP dictionaries are already validated/canonicalized; BM25 dictionaries are
     already analyzed TFs. Neither scorer mutates the shared query dictionaries.
     """
-    search = index._search_prepared if isinstance(index, SparseIpIndex) else index.search
-    return search(queries, top_k, valid_mask=valid_mask)
+    if isinstance(index, SparseIpIndex):
+        return index._search_prepared(
+            queries, top_k, valid_mask=valid_mask, range_filter=range_filter,
+        )
+    return index.search(queries, top_k, valid_mask=valid_mask)

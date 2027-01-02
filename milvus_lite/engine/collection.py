@@ -871,6 +871,7 @@ class Collection:
                 expr=expr,
                 output_fields=output_fields,
                 timezone=timezone,
+                range_filter=range_filter,
             )
         else:
             # Dense float vector search — auto-embed text queries if needed
@@ -1046,6 +1047,7 @@ class Collection:
         expr: Optional[str],
         output_fields: Optional[List[str]],
         timezone: Optional[str] = None,
+        range_filter: Optional[float] = None,
     ) -> List[List[dict]]:
         """Sparse search using independent IP or BM25 per-segment indexes.
 
@@ -1154,7 +1156,7 @@ class Collection:
 
             # Search this segment's cached index
             local_ids, dists = _search_prepared_sparse_index(
-                cached_idx, query_sparse, top_k, valid_mask=valid_mask,
+                cached_idx, query_sparse, top_k, valid_mask=valid_mask, range_filter=range_filter,
             )
             for qi in range(nq):
                 for j in range(top_k):
@@ -1194,7 +1196,9 @@ class Collection:
 
             mt_idx = create_sparse_index(metric_type, index_params)
             mt_idx.build(mt_sparse, valid_mask=mt_valid)
-            local_ids, dists = _search_prepared_sparse_index(mt_idx, query_sparse, top_k)
+            local_ids, dists = _search_prepared_sparse_index(
+                mt_idx, query_sparse, top_k, range_filter=range_filter,
+            )
             for qi in range(nq):
                 for j in range(top_k):
                     lid = int(local_ids[qi, j])
