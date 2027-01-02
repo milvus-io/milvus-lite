@@ -167,20 +167,24 @@ def _extract_column(
     """
     dtype_int = int(fd.type)
 
-    is_vector = False
+    is_dense_vector = False
     if fd.HasField("scalars"):
         column = _extract_scalar_column(fd, dtype_int)
     elif fd.HasField("vectors"):
         column = _extract_vector_column(fd, dtype_int, num_rows)
-        is_vector = True
+        is_dense_vector = dtype_int == 101
+    elif dtype_int == 104 and fd.valid_data and not any(fd.valid_data):
+        # PyMilvus 2.6 can omit the vectors message for an all-null column.
+        column = []
     else:
         raise SchemaValidationError(
             f"FieldData {fd.field_name!r} has neither scalars nor vectors"
         )
 
     # Apply valid_data null mask if present (nullable fields).
-    # Skip for vector columns — _extract_vector_column already handles valid_data.
-    valid_list = list(fd.valid_data) if not is_vector else []
+    # Dense vectors already expand their flat buffer. Sparse vectors have
+    # one payload per valid row and share the scalar expansion below.
+    valid_list = list(fd.valid_data) if not is_dense_vector else []
     if valid_list:
         if len(valid_list) != num_rows:
             raise SchemaValidationError(
@@ -300,7 +304,7 @@ def _extract_vector_column(fd, dtype_int: int, num_rows: int) -> List[Any]:
     vectors = fd.vectors
 
     if dtype_int == 104:  # SparseFloatVector
-        return _extract_sparse_vector_column(fd, num_rows)
+        return _extract_sparse_vector_column(fd)
 
     if dtype_int != 101:  # FloatVector
         raise SchemaValidationError(
@@ -309,28 +313,40 @@ def _extract_vector_column(fd, dtype_int: int, num_rows: int) -> List[Any]:
             f"support (supported: FloatVector, SparseFloatVector)"
         )
 
-    if not vectors.HasField("float_vector"):
-        raise SchemaValidationError(
-            f"FieldData {fd.field_name!r} declared FloatVector but no "
-            f"float_vector data is set"
-        )
-
     dim = int(vectors.dim)
     if dim <= 0:
         raise SchemaValidationError(
             f"FieldData {fd.field_name!r} has invalid dim {dim}"
         )
 
+    valid_list = list(fd.valid_data)
+    if valid_list and len(valid_list) != num_rows:
+        raise SchemaValidationError(
+            f"FieldData {fd.field_name!r} valid_data length "
+            f"{len(valid_list)} != num_rows {num_rows}"
+        )
+
+    if not vectors.HasField("float_vector"):
+        # PyMilvus sends only the dimension and mask for all-null batches.
+        if valid_list and not any(valid_list) and vectors.WhichOneof("data") is None:
+            return [None] * num_rows
+        raise SchemaValidationError(
+            f"FieldData {fd.field_name!r} declared FloatVector but no "
+            f"float_vector data is set"
+        )
+
     flat = list(vectors.float_vector.data)
     expected_full = num_rows * dim
 
     if len(flat) == expected_full:
-        # Full form: all rows present.
-        return [flat[i * dim:(i + 1) * dim] for i in range(num_rows)]
+        # Full form: null rows have placeholder coordinates.
+        return [
+            flat[i * dim:(i + 1) * dim] if not valid_list or valid_list[i] else None
+            for i in range(num_rows)
+        ]
 
     # Compact form: nullable vector — flat contains only non-null rows.
     # Check that len(flat) matches n_valid * dim.
-    valid_list = list(fd.valid_data)
     if valid_list:
         n_valid = sum(1 for v in valid_list if v)
         if len(flat) == n_valid * dim:
@@ -352,7 +368,7 @@ def _extract_vector_column(fd, dtype_int: int, num_rows: int) -> List[Any]:
     )
 
 
-def _extract_sparse_vector_column(fd, num_rows: int) -> List[Any]:
+def _extract_sparse_vector_column(fd) -> List[Any]:
     """Extract SparseFloatVector column as list of dict[int, float]."""
     from milvus_lite.analyzer.sparse import bytes_to_sparse
 
@@ -363,17 +379,7 @@ def _extract_sparse_vector_column(fd, num_rows: int) -> List[Any]:
             f"sparse_float_vector data is set"
         )
 
-    sfa = vectors.sparse_float_vector
-    column: List[Any] = []
-    for content_bytes in sfa.contents:
-        column.append(bytes_to_sparse(content_bytes))
-
-    if len(column) != num_rows:
-        raise SchemaValidationError(
-            f"FieldData {fd.field_name!r} sparse_float_vector has "
-            f"{len(column)} rows, expected {num_rows}"
-        )
-    return column
+    return [bytes_to_sparse(data) for data in vectors.sparse_float_vector.contents]
 
 
 # ── records → Milvus (Query / Get / Search response path) ───────────
@@ -527,17 +533,17 @@ def _build_field_data(name, fschema, column):
             )
         fd.vectors.dim = dim
         flat: List[float] = []
-        zero_row = [0.0] * dim
+        # PyMilvus indexes the compact payload by the number of valid
+        # vectors preceding each row. Null rows only occupy a validity bit.
         for v in column:
             if v is None:
-                flat.extend(zero_row)  # placeholder; valid_data marks it null
-            else:
-                if len(v) != dim:
-                    raise SchemaValidationError(
-                        f"vector value for {name!r} has length {len(v)}, "
-                        f"expected dim {dim}"
-                    )
-                flat.extend(float(x) for x in v)
+                continue
+            if len(v) != dim:
+                raise SchemaValidationError(
+                    f"vector value for {name!r} has length {len(v)}, "
+                    f"expected dim {dim}"
+                )
+            flat.extend(float(x) for x in v)
         fd.vectors.float_vector.data.extend(flat)
         return fd
 
@@ -547,8 +553,9 @@ def _build_field_data(name, fschema, column):
         max_dim = 0
         for v in column:
             if v is None:
-                fd.vectors.sparse_float_vector.contents.append(b"")
-            elif isinstance(v, bytes):
+                # PyMilvus uses valid_data to index the compact payload.
+                continue
+            if isinstance(v, bytes):
                 fd.vectors.sparse_float_vector.contents.append(v)
                 sv = bytes_to_sparse(v)
                 if sv:

@@ -44,6 +44,33 @@ def _setup(client, *, mixed=True):
     return name
 
 
+@pytest.mark.parametrize("values", [
+    [None, {1: 2.0}, None, {1: 3.0}],
+    [None, None],
+])
+def test_nullable_sparse_roundtrip(milvus_client, values):
+    name = "nullable_sparse"
+    schema = MilvusClient.create_schema(auto_id=False)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR, nullable=True)
+    indexes = milvus_client.prepare_index_params()
+    indexes.add_index(field_name="sparse", index_type="SPARSE_INVERTED_INDEX", metric_type="IP")
+    milvus_client.create_collection(name, schema=schema, index_params=indexes)
+    milvus_client.insert(name, [
+        {"id": i, "sparse": value} for i, value in enumerate(values)
+    ])
+
+    for flushed in (False, True):
+        if flushed:
+            milvus_client.flush(name)
+        rows = milvus_client.query(name, filter="id >= 0", output_fields=["sparse"])
+        assert {row["id"]: row["sparse"] for row in rows} == dict(enumerate(values))
+        [hits] = milvus_client.search(name, data=[{1: 1.0}], anns_field="sparse", limit=5)
+        assert {hit["id"] for hit in hits} == {
+            i for i, value in enumerate(values) if value is not None
+        }
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
 def test_pymilvus_sparse_ip_scores_and_field_default(milvus_client, mixed, explicit):

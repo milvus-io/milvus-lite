@@ -199,3 +199,32 @@ class TestAnnsField:
                 )
                 assert len(results) == 1
                 assert results[0][0]["id"] == 1
+
+
+def test_nullable_dense_vector_survives_flush_and_reopen(tmp_path):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2, nullable=True),
+    ])
+    def check_results(col):
+        # A real zero vector is a valid nearest neighbor, a null vector is not.
+        for expr, expected in [(None, [2, 3]), ("id != 2", [3])]:
+            hits = col.search([[0, 0]], metric_type="L2", top_k=3, expr=expr)[0]
+            assert [hit["id"] for hit in hits] == expected
+
+    path = str(tmp_path / "data")
+    with closing(Collection("c", path, schema)) as col:
+        col.insert([
+            {"id": 1, "vec": None},
+            {"id": 2, "vec": [0, 0]},
+            {"id": 3, "vec": [1, 0]},
+        ])
+        assert col.get([1])[0]["vec"] is None
+        check_results(col)
+        col.flush()
+        check_results(col)
+
+    with closing(Collection("c", path, schema)) as reopened:
+        assert reopened.get([1])[0]["vec"] is None
+        assert reopened.get([2])[0]["vec"] == [0, 0]
+        check_results(reopened)

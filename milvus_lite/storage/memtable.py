@@ -246,6 +246,9 @@ class MemTable:
         )
         return pks, seqs_arr, vectors_arr, row_refs
 
+    def is_nullable(self, field_name: str) -> bool:
+        return self._data_schema.field(field_name).nullable
+
     def to_search_snapshot(
         self,
         vector_field: Optional[str],
