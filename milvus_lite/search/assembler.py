@@ -12,7 +12,7 @@ agnostic.
 from __future__ import annotations
 
 from heapq import merge
-from itertools import groupby
+from itertools import chain, groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple
 
@@ -28,6 +28,29 @@ if TYPE_CHECKING:
 
 """Record source for deferred materialization."""
 RecordSource = Tuple[Any, int]  # (segment_or_memtable, row_index)
+
+
+def scoped_segments(
+    segments: Iterable["Segment"], partition_names: Optional[List[str]],
+) -> Tuple[List["Segment"], Optional[dict[Any, int]]]:
+    """Select data sources and check other partitions for newer PKs.
+
+    Track only keys present in the selected segments. No scalar or vector
+    buffers are needed from excluded segments.
+    """
+    if not partition_names:
+        return [seg for seg in segments if seg.num_rows], None
+    partitions = set(partition_names)
+    selected, excluded = [], []
+    for seg in segments:
+        if seg.num_rows:
+            (selected if seg.partition in partitions else excluded).append(seg)
+
+    versions = dict.fromkeys(chain.from_iterable(seg.pks for seg in selected), -1)
+    for seg in excluded:
+        for pk in versions.keys() & seg.pk_to_row.keys():
+            versions[pk] = max(versions[pk], int(seg.seqs[seg.pk_to_row[pk]]))
+    return selected, versions
 
 
 def segment_pk_page(
@@ -64,11 +87,13 @@ def segment_pk_page(
 
     partitions = set(partition_names) if partition_names else None
     streams = []
+    excluded = []
     for seg in segments:
-        if partitions is not None and seg.partition not in partitions:
-            continue
         if len(seg.pk_to_row) != seg.num_rows:
             return None  # Multiple versions within one segment need the full mask.
+        if partitions is not None and seg.partition not in partitions:
+            excluded.append(seg)
+            continue
         streams.append(candidates(seg))
 
     page = []
@@ -78,6 +103,11 @@ def segment_pk_page(
     for pk, versions in groupby(merge(*streams, key=by_pk), key=by_pk):
         _, seq, seg, row = max(versions, key=by_seq)
         if delta_index.is_deleted(pk, seq):
+            continue
+        if any(
+            int(other.seqs[i]) > seq
+            for other in excluded if (i := other.find_row(pk)) is not None
+        ):
             continue
         if offset:
             offset -= 1
@@ -115,7 +145,7 @@ def assemble_candidates(
     from milvus_lite.search.filter import evaluate_mask
     from milvus_lite.search.indexed_filter import evaluate_segment_filter
 
-    partition_filter = set(partition_names) if partition_names else None
+    selected, excluded_versions = scoped_segments(segments, partition_names)
 
     pk_chunks: List[List[Any]] = []
     seq_chunks: List[np.ndarray] = []
@@ -124,11 +154,7 @@ def assemble_candidates(
     filter_chunks: List[np.ndarray] = []
 
     # ── segments (deferred materialization) ────────────────────
-    for seg in segments:
-        if partition_filter is not None and seg.partition not in partition_filter:
-            continue
-        if seg.num_rows == 0:
-            continue
+    for seg in selected:
         pk_chunks.append(list(seg.pks))
         seq_chunks.append(seg.seqs)
         if vector_field is not None:
@@ -143,6 +169,7 @@ def assemble_candidates(
 
     # ── memtable (deferred materialization) ─────────────────────
     mt_pks, mt_seqs, mt_vecs, mt_row_refs, mt_table = memtable.to_search_snapshot(
+        excluded_versions=excluded_versions,
         vector_field=vector_field,
         partition_names=partition_names,
         include_table=filter_compiled is not None,
@@ -195,6 +222,13 @@ def assemble_candidates(
                        if filter_chunks else np.zeros(0, dtype=bool))
     else:
         filter_mask = None
+
+    if excluded_versions and max(excluded_versions.values()) >= 0:
+        if filter_mask is None:
+            filter_mask = np.ones(len(all_pks), dtype=bool)
+        for i, pk in enumerate(all_pks):
+            if excluded_versions.get(pk, -1) > int(all_seqs[i]):
+                filter_mask[i] = False
 
     return all_pks, all_seqs, all_vectors, all_rec_sources, filter_mask
 

@@ -162,6 +162,78 @@ def test_drop_partition_with_data(tmp_path, schema):
     c.close()
 
 
+@pytest.mark.parametrize("delete_latest", [False, True])
+def test_drop_partition_versions_stay_hidden_after_reopen(tmp_path, schema, delete_latest):
+    path = str(tmp_path / "data")
+    c = Collection("test", path, schema)
+    try:
+        c.create_partition("p1")
+        old = {"id": "moved", "vec": [1, 0, 0, 0], "score": 1.0}
+        c.insert([old, dict(old, id="unchanged")])
+        c.flush()
+        c.upsert([dict(old, score=2.0)], partition_name="p1")
+        if delete_latest:
+            c.flush()
+            c.delete(["moved"], partition_name="p1")
+        c.drop_partition("p1")
+        assert c.get(["moved"]) == []
+        assert c.num_entities == 1
+    finally:
+        c.close()
+
+    c = Collection("test", path, schema)
+    try:
+        assert c.get(["moved"]) == []
+        assert [r["id"] for r in c.query(None)] == ["unchanged"]
+        c.insert([dict(old, score=3.0)])
+        assert c.get(["moved"])[0]["score"] == 3.0
+    finally:
+        c.close()
+
+
+def test_drop_partition_versions_keep_newer_survivor(col):
+    col.create_partition("p1")
+    old = {"id": "moved", "vec": [1, 0, 0, 0], "score": 1.0}
+    col.insert([old], partition_name="p1")
+    col.flush()
+    col.upsert([dict(old, score=2.0)])
+    col.drop_partition("p1")
+    assert col.get(["moved"])[0]["score"] == 2.0
+    assert col._manifest.get_delta_files("_default") == []
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_drop_partition_versions_save_error(col, monkeypatch, published):
+    col.create_partition("p1")
+    old = {"id": "moved", "vec": [1, 0, 0, 0], "score": 1.0}
+    col.insert([old])
+    col.flush()
+    col.upsert([dict(old, score=2.0)], partition_name="p1")
+    col.flush()
+    seq = col._manifest.current_seq
+    save = col._manifest.save
+
+    def fail():
+        if published:
+            save()
+        raise OSError("save failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(col._manifest, "save", fail)
+        with pytest.raises(OSError, match="save failed"):
+            col.drop_partition("p1")
+    if published:
+        assert not col.has_partition("p1")
+        assert col.get(["moved"]) == []
+        return
+    assert col.has_partition("p1")
+    assert col._manifest.current_seq == seq
+    assert col._manifest.get_delta_files("_default") == []
+    assert col.get(["moved"])[0]["score"] == 2.0
+    col.drop_partition("p1")
+    assert col.get(["moved"]) == []
+
+
 def test_drop_partition_with_pending_memtable_flushes_first(tmp_path, schema):
     """If the memtable has rows targeting an OTHER partition when we
     drop p1, we should not lose them. The drop should auto-flush first."""
@@ -183,3 +255,49 @@ def test_drop_partition_with_pending_memtable_flushes_first(tmp_path, schema):
     assert len(rec) == 1
     assert rec[0]["id"] == "a"
     c.close()
+
+
+@pytest.mark.parametrize("flushed", [False, True])
+def test_moved_key_is_hidden_from_previous_partition(col, flushed):
+    col.create_partition("east")
+    col.insert([
+        {"id": "a", "vec": [1, 0, 0, 0], "score": 1},
+        {"id": "b", "vec": [0, 1, 0, 0], "score": 2},
+    ])
+    col.flush()
+    col.upsert([{"id": "a", "score": 3}], partition_name="east")
+    if flushed:
+        col.flush()
+
+    original = ["_default"]
+    assert col.get(["a"], partition_names=["east"])[0]["score"] == 3
+    # The old version matches the predicate. Exclude it before pagination.
+    result = {
+        "get": col.get(["a", "b"], partition_names=original),
+        "query": col.query("score < 3", partition_names=original),
+        "ordered": col.query(None, partition_names=original, limit=1, order_by_pk=True),
+    }
+    assert {k: [r["id"] for r in rows] for k, rows in result.items()} == {
+        "get": ["b"], "query": ["b"], "ordered": ["b"],
+    }
+    assert col.partition_num_entities("_default") == 1
+
+    col.upsert([{"id": "a", "score": 4}])
+    assert col.get(["a"], partition_names=original)[0]["score"] == 4
+    assert col.query(None, partition_names=["east"]) == []
+
+
+def test_moved_key_check_uses_one_memtable_snapshot(col, monkeypatch):
+    col.create_partition("east")
+    col.insert([{"id": "a", "vec": [1, 0, 0, 0], "score": 1}], partition_name="east")
+    snapshot = col._memtable.to_search_snapshot
+
+    def replace_after_read(*args, **kwargs):
+        captured = snapshot(*args, **kwargs)
+        col.upsert([{"id": "a", "score": 2}], partition_name="east")
+        return captured
+
+    monkeypatch.setattr(col._memtable, "to_search_snapshot", replace_after_read)
+    # A second read of PK versions would discard the row just captured.
+    rows = col.query(None, partition_names=["east"])
+    assert [(row["id"], row["score"]) for row in rows] == [("a", 1)]

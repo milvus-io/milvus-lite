@@ -71,6 +71,7 @@ from milvus_lite.index.scalar import (
 from milvus_lite.index.spec import IndexSpec
 from milvus_lite.schema.types import DataType, FunctionType
 from milvus_lite.schema.arrow_builder import (
+    build_delta_schema,
     build_wal_data_schema,
     build_wal_delta_schema,
     get_primary_field,
@@ -88,6 +89,8 @@ from milvus_lite.search.assembler import assemble_candidates, segment_pk_page
 from milvus_lite.search.distance import SUPPORTED_METRICS
 from milvus_lite.search.executor import execute_search
 from milvus_lite.search.executor_indexed import execute_search_with_index
+from milvus_lite.storage.delta_file import write_delta_file
+from milvus_lite.storage.delta_index import DeltaIndex
 from milvus_lite.storage.manifest import Manifest
 from milvus_lite.storage.memtable import MemTable
 from milvus_lite.storage.segment import Segment
@@ -678,10 +681,9 @@ class Collection:
 
         Lookup order per pk:
             1. MemTable._pk_index → live insert (newest possible state)
-            2. MemTable._delete_index → live tombstone shadows everything
-            3. Segments → scan for the largest seq across all segments
-               in the requested partitions; check delta_index for an
-               on-disk tombstone with a larger seq.
+            2. A pending delete or a live row in another partition hides older rows.
+            3. Resolve the largest seq across all segments before checking
+               the requested partitions and on-disk tombstones.
 
         If ``expr`` is provided, hit records are additionally filtered
         by the compiled scalar expression.
@@ -712,8 +714,8 @@ class Collection:
             mt_rec = mt.get(pk, partition_filter=partition_filter)
             if mt_rec is not None:
                 rec = mt_rec
-            elif mt.is_locally_deleted(pk):
-                # Step 2: live tombstone shadows any segment hit.
+            elif mt.shadows_segment(pk):
+                # Step 2: no segment version can be visible.
                 continue
             else:
                 # Step 3: scan segments for the latest version of pk.
@@ -721,8 +723,6 @@ class Collection:
                 best_segment: Optional[Segment] = None
                 best_row_idx: int = -1
                 for segment in seg_snap:
-                    if partition_filter is not None and segment.partition not in partition_filter:
-                        continue
                     row_idx = segment.find_row(pk)
                     if row_idx is None:
                         continue
@@ -733,6 +733,8 @@ class Collection:
                         best_row_idx = row_idx
 
                 if best_segment is not None:
+                    if partition_filter is not None and best_segment.partition not in partition_filter:
+                        continue
                     if not delta_snap.is_deleted(pk, best_seq):
                         rec = best_segment.row_to_dict(best_row_idx)
 
@@ -1525,6 +1527,43 @@ class Collection:
         )
         os.makedirs(partition_dir, exist_ok=True)
 
+    def _partition_drop_delta(self, partition_name: str) -> Optional[pa.Table]:
+        """Find older rows that would otherwise become visible after a drop.
+
+        Called with the writer and maintenance locks held after flushing.
+        Only inspect primary keys, sequence numbers and delete files.
+        """
+        if partition_name == DEFAULT_PARTITION:
+            return None  # The manifest rejects this drop.
+        segments = self._segment_cache.values()
+        if not any(seg.partition != partition_name for seg in segments):
+            return None
+
+        # A scoped delete may exist only in the partition being removed.
+        paths = [
+            os.path.join(self._data_dir, "partitions", partition_name, rel)
+            for rel in self._manifest.get_delta_files(partition_name)
+        ]
+        removed = DeltaIndex.rebuild_from(self._pk_name, {partition_name: paths}).snapshot
+        for seg in segments:
+            if seg.partition == partition_name:
+                for pk, seq in zip(seg.pks, seg.seqs):
+                    removed[pk] = max(removed.get(pk, -1), int(seq))
+
+        surviving: Dict[Any, int] = {}
+        for seg in segments:
+            if seg.partition != partition_name:
+                for pk in removed.keys() & seg.pk_to_row.keys():
+                    seq = int(seg.seqs[seg.pk_to_row[pk]])
+                    surviving[pk] = max(surviving.get(pk, -1), seq)
+        hidden = [pk for pk, seq in surviving.items() if seq < removed[pk]]
+        if not hidden:
+            return None
+        return pa.Table.from_pydict(
+            {self._pk_name: hidden, "_seq": [self._next_seq] * len(hidden)},
+            schema=build_delta_schema(self._schema),
+        )
+
     @_serialized_write
     def drop_partition(self, partition_name: str) -> None:
         """Drop a partition and remove all its on-disk files.
@@ -1539,11 +1578,8 @@ class Collection:
           future indexes/).
         - Drops any cached Segments belonging to this partition.
 
-        Tombstones in delta_index for the dropped partition's pks are
-        left intact — they will be GC'd by the regular tombstone GC
-        once min_active_data_seq advances past them. This is safe
-        because dropping a partition means there is no longer any
-        live data row those tombstones could shadow.
+        Keep older versions of a moved key hidden. Publish any required
+        tombstones in the default partition together with the drop.
         """
         if self._partition_key_field is not None:
             raise SchemaValidationError(
@@ -1562,16 +1598,31 @@ class Collection:
             self._trigger_flush()
 
         with self._maintenance_lock:
-            # remove_partition raises DefaultPartitionError or
-            # PartitionNotFoundError as appropriate.  Re-validates
-            # existence under lock (guards against concurrent drop).
-            self._manifest.remove_partition(partition_name)
-            self._manifest.save()
+            delta = self._partition_drop_delta(partition_name)
+            rel = None
+            seq = self._manifest.current_seq
+            if delta is not None:
+                seq = self._next_seq
+                target = os.path.join(self._data_dir, "partitions", DEFAULT_PARTITION)
+                rel = write_delta_file(delta, target, seq, seq)
 
-            # Drop in-memory segment cache entries for this partition.
-            for key in list(self._segment_cache.keys()):
-                if key[0] == partition_name:
-                    del self._segment_cache[key]
+            # Directory sync may fail after the manifest was replaced. Match
+            # the state visible on disk even when the caller gets an error.
+            version = self._manifest.version
+            try:
+                self._manifest.commit_partition_drop(partition_name, rel, seq)
+            finally:
+                if self._manifest.version != version:
+                    for key in list(self._segment_cache):
+                        if key[0] == partition_name:
+                            del self._segment_cache[key]
+                    if delta is not None:
+                        self._next_seq += 1
+                        try:
+                            self._delta_index.add_table(delta)
+                        except BaseException:
+                            self._manifest.needs_recovery = True
+                            raise
 
         # Remove on-disk partition directory.  Safe outside the lock:
         # the partition is already gone from the manifest, so bg
@@ -1938,40 +1989,14 @@ class Collection:
         return self._num_entities(partition_names=[partition_name])
 
     def _num_entities(self, partition_names: Optional[List[str]], *, snapshot=None) -> int:
-        pk_chunks: List[List[Any]] = []
-        seq_chunks: List[np.ndarray] = []
-
-        seg_snap, delta_snap, mt = snapshot if snapshot is not None else self._read_snapshot()
-
-        for seg in seg_snap:
-            if partition_names is not None and seg.partition not in partition_names:
-                continue
-            if seg.num_rows == 0:
-                continue
-            pk_chunks.append(list(seg.pks))
-            seq_chunks.append(seg.seqs)
-
-        mt_pks, mt_seqs, _vecs, _records = mt.to_search_arrays(
-            vector_field=None,
-            partition_names=partition_names,
-        )
-        if mt_pks:
-            pk_chunks.append(mt_pks)
-            seq_chunks.append(mt_seqs)
-
-        if not pk_chunks:
-            return 0
-
-        all_pks: List[Any] = []
-        for c in pk_chunks:
-            all_pks.extend(c)
-        all_seqs = np.concatenate(seq_chunks)
-
         from milvus_lite.search.bitmap import build_valid_mask
-        mask = build_valid_mask(
-            all_pks, all_seqs, delta_snap,
-            memtable=mt,
+
+        segments, delta, mt = snapshot if snapshot is not None else self._read_snapshot()
+        pks, seqs, _, _, mask = assemble_candidates(
+            segments=segments, memtable=mt, vector_field=None,
+            partition_names=partition_names, include_sources=False,
         )
+        mask = build_valid_mask(pks, seqs, delta, filter_mask=mask, memtable=mt)
         return int(mask.sum())
 
     def describe(self) -> dict:
