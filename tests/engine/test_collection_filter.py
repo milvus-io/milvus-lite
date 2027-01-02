@@ -758,6 +758,31 @@ def test_dynamic_path_invalid_values_do_not_match(col_dynamic, flush, expr):
     assert col_dynamic.query(expr) == []
 
 
+@pytest.mark.parametrize("expr, expected", [
+    ("not array_contains(tags, 1)", [2, 4]),
+    ("not array_contains_all(tags, [1, 2])", [2, 4]),
+    ("not array_contains_any(tags, [1, 3])", [2, 4]),
+    ("array_length(tags) == 0", [2]),
+    ("not (array_length(tags) > 0)", [2]),
+])
+def test_nullable_array_filters(tmp_path, expr, expected):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="tags", dtype=DataType.ARRAY, element_type=DataType.INT64,
+                    max_capacity=4, nullable=True),
+    ])
+    col = Collection("c", str(tmp_path / "data"), schema)
+    try:
+        col.insert([
+            {"id": i, "vec": [1, 0], "tags": tags}
+            for i, tags in enumerate([None, [], [1, 2], [2]], start=1)
+        ])
+        assert [row["id"] for row in col.query(expr)] == expected
+    finally:
+        col.close()
+
+
 @pytest.mark.parametrize("flush", [False, True])
 @pytest.mark.parametrize(
     "expr, expected_ids",
@@ -1050,6 +1075,24 @@ def _populate_json(col):
         {"id": 2, "vec": [0, 1, 0, 0], "info": {"a": {"b": 5, "c": "y"}}},
         {"id": 3, "vec": [0, 0, 1, 0], "info": {"a": {"b": 10, "c": "z"}}},
     ])
+
+
+@pytest.mark.parametrize("target, expected", [
+    ("[1, 2]", [1]),
+    ("[2, 1]", [2]),
+    ("[]", [4]),
+])
+def test_json_contains_list_literal(col_json, target, expected):
+    """A list target must match a single nested array in the same order."""
+    col_json.insert([
+        {"id": i, "vec": [1, 0, 0, 0], "info": {"pairs": pairs}}
+        for i, pairs in enumerate([[[1, 2], [3]], [[2, 1]], [1, 2], [[]], []], start=1)
+    ])
+    expr = f'json_contains(info["pairs"], {target})'
+    assert [row["id"] for row in col_json.query(expr)] == expected
+    col_json.flush()
+    [hits] = col_json.search([[1, 0, 0, 0]], top_k=5, metric_type="L2", expr=expr)
+    assert [hit["id"] for hit in hits] == expected
 
 
 def test_query_json_chained_access(col_json):

@@ -150,6 +150,9 @@ def _eval_row(node, row: dict) -> Any:
     if isinstance(node, IntervalLit):
         return interval_micros_to_timedelta(node.value)
 
+    if isinstance(node, ListLit):
+        return [_eval_row(element, row) for element in node.elements]
+
     if isinstance(node, FieldRef):
         return row.get(node.name)
 
@@ -332,6 +335,8 @@ def _eval_row(node, row: dict) -> Any:
     # ── Array functions ─────────────────────────────────────────
     if isinstance(node, ArrayContainsOp):
         arr = _eval_container(node.value, row)
+        if arr is None:
+            return None
         if not isinstance(arr, (list, tuple)):
             return False
         if node.mode == "any_one":
@@ -351,6 +356,8 @@ def _eval_row(node, row: dict) -> Any:
 
     if isinstance(node, ArrayLengthOp):
         arr = _eval_container(node.value, row)
+        if arr is None:
+            return None
         if not isinstance(arr, (list, tuple)):
             return 0
         return len(arr)
