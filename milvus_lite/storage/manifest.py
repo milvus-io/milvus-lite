@@ -305,6 +305,21 @@ class Manifest:
             raise PartitionNotFoundError(name)
         del self._partitions[name]
 
+    def commit_partition_drop(
+        self, name: str, delta_file: Optional[str], seq: int,
+    ) -> None:
+        """Publish the drop and any replacement tombstones in one checkpoint."""
+        version = self.version
+        previous = self._partitions.get(name)
+        self.remove_partition(name)
+        try:
+            deltas = [(DEFAULT_PARTITION, delta_file)] if delta_file else []
+            self.commit_flush([], deltas, seq, self.active_wal_number)
+        finally:
+            # commit_flush rolls back the delta list and sequence on failure.
+            if self.version == version and previous is not None:
+                self._partitions[name] = previous
+
     def has_partition(self, name: str) -> bool:
         return name in self._partitions
 

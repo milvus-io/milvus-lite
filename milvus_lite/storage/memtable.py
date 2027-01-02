@@ -251,6 +251,7 @@ class MemTable:
         vector_field: Optional[str],
         partition_names: Optional[List[str]] = None,
         include_table: bool = False,
+        excluded_versions: Optional[Dict[Any, int]] = None,
     ) -> Tuple[
         List[Any],
         "np.ndarray",
@@ -265,6 +266,9 @@ class MemTable:
         MemTable states while a writer is active. This method captures
         candidate arrays and the optional filter-evaluation table under
         one lock, so their row order and lengths are identical.
+
+        If supplied, update excluded_versions for the caller's segment
+        keys under the same lock as the in-scope rows.
         """
         import numpy as np
 
@@ -293,6 +297,8 @@ class MemTable:
                     if batch_idx not in partitions:
                         partitions[batch_idx] = batch.column("_partition").to_pylist()
                     if partitions[batch_idx][row_idx] not in partition_filter:
+                        if excluded_versions is not None and pk in excluded_versions:
+                            excluded_versions[pk] = max(excluded_versions[pk], seq)
                         continue
                 if vector_field is not None:
                     grouped.setdefault(batch_idx, []).append((len(pks), row_idx))
@@ -359,6 +365,11 @@ class MemTable:
         """
         with self._lock:
             return self._row_to_dict(self._insert_batches[batch_idx], row_idx)
+
+    def shadows_segment(self, pk_value: Any) -> bool:
+        """A live row in any partition or a pending delete hides older rows."""
+        with self._lock:
+            return pk_value in self._pk_index or pk_value in self._delete_index
 
     def is_locally_deleted(self, pk_value: Any) -> bool:
         """True iff *pk_value* has a tombstone in this MemTable's local
