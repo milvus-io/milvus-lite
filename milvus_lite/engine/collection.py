@@ -880,6 +880,10 @@ class Collection:
                 raise ValueError(
                     f"query_vectors must be a 2-D list, got shape {q_arr.shape}"
                 )
+            if q_arr.shape[1] != field_schema.dim:
+                raise ValueError(
+                    f"query dimension {q_arr.shape[1]} != vector dimension {field_schema.dim}"
+                )
             compiled_filter = self._compile_filter(expr, timezone=timezone) if expr else None
             indexed_filter_plan = self._indexed_filter_plan(compiled_filter)
             seg_snap, delta_snap, mt = self._read_snapshot()
