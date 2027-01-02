@@ -66,6 +66,27 @@ def _vector(dim: int, position: int) -> list[float]:
     return vector.tolist()
 
 
+@pytest.mark.parametrize("fields", [
+    {},
+    {"image": None},
+    {"image": [1, 2]},
+    {"image": [1, True, 0]},
+])
+def test_insert_validates_every_dense_vector_before_writing(tmp_path, fields):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="text", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="image", dtype=DataType.FLOAT_VECTOR, dim=3),
+    ])
+    with closing(Collection("multi", str(tmp_path), schema)) as col:
+        with pytest.raises(SchemaValidationError, match="vector field 'image'"):
+            col.insert([
+                {"id": 1, "text": [1, 0], "image": [0, 1, 0]},
+                {"id": 2, "text": [0, 1], **fields},
+            ])
+        assert col.get([1, 2]) == []
+
+
 class TestAnnsField:
     def test_default_uses_float_vector(self):
         """anns_field=None defaults to the FLOAT_VECTOR field."""
@@ -93,6 +114,25 @@ class TestAnnsField:
             )
             assert len(results) == 1
             assert len(results[0]) == 2
+
+    @pytest.mark.parametrize("state", ["empty", "growing", "flushed"])
+    def test_query_dimension_matches_selected_field(self, tmp_path, state):
+        schema = CollectionSchema(fields=[
+            FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+            FieldSchema(name="small", dtype=DataType.FLOAT_VECTOR, dim=1),
+            FieldSchema(name="large", dtype=DataType.FLOAT_VECTOR, dim=3),
+        ])
+        with closing(Collection(name="multi", data_dir=str(tmp_path), schema=schema)) as col:
+            if state != "empty":
+                col.insert([{"id": 1, "small": [1.0], "large": [1.0, 1.0, 1.0]}])
+            if state == "flushed":
+                col.flush()
+
+            # NumPy can silently broadcast a single component across all three.
+            with pytest.raises(ValueError, match="dimension"):
+                col.search([[1.0]], top_k=1, metric_type="L2", anns_field="large")
+            [hits] = col.search([[1.0]], top_k=1, metric_type="L2", anns_field="small")
+            assert [hit["id"] for hit in hits] == ([] if state == "empty" else [1])
 
     def test_explicit_field_selects_matching_segment_index(self):
         """Each dense field uses its own segment vectors and index."""
