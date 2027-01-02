@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Optional, Tuple
 
 import numpy as np
+import pyarrow as pa
 
 from milvus_lite.schema.types import DataType
 from milvus_lite.search.filter.ast import (
@@ -122,7 +123,7 @@ def plan_indexed_filter(
 ) -> IndexedFilterPlan | PartialIndexedFilterPlan | None:
     indexed_fields = set(indexed_fields)
     ast = compiled.ast
-    full = _plan(ast, indexed_fields)
+    full = _plan(ast, indexed_fields, compiled)
     if full is not None or compiled.backend != "python":
         return full
 
@@ -157,7 +158,9 @@ def plan_indexed_filter(
     return PartialIndexedFilterPlan(indexed, residual)
 
 
-def _plan(node, indexed_fields: set[str]) -> Optional[IndexedFilterPlan]:
+def _plan(
+    node, indexed_fields: set[str], compiled: CompiledExpr,
+) -> Optional[IndexedFilterPlan]:
     if isinstance(node, CmpOp):
         return _plan_cmp(node, indexed_fields)
     if isinstance(node, InOp):
@@ -168,6 +171,18 @@ def _plan(node, indexed_fields: set[str]) -> Optional[IndexedFilterPlan]:
         values = _literal_list(node.values)
         if values is None:
             return None
+        dtype = compiled.fields[node.field.name].dtype
+        if values and dtype in (DataType.FLOAT, DataType.DOUBLE):
+            # Arrow membership casts the value set to the column's precision.
+            # Leave unsafe casts and signed zero to the scan: Python dict keys
+            # cannot distinguish -0.0 from 0.0.
+            target = pa.float32() if dtype == DataType.FLOAT else pa.float64()
+            try:
+                values = tuple(pa.array(values).cast(target).to_pylist())
+            except (pa.ArrowInvalid, OverflowError):
+                return None
+            if 0.0 in values:
+                return None
         op = "not in" if node.negate else "in"
         return PredicatePlan(ScalarPredicate(op=op, field_name=node.field.name, values=values))
     if isinstance(node, IsNullOp):
@@ -178,12 +193,12 @@ def _plan(node, indexed_fields: set[str]) -> Optional[IndexedFilterPlan]:
         op = "is not null" if node.negate else "is null"
         return PredicatePlan(ScalarPredicate(op=op, field_name=node.field.name))
     if isinstance(node, And):
-        operands = tuple(_plan(op, indexed_fields) for op in node.operands)
+        operands = tuple(_plan(op, indexed_fields, compiled) for op in node.operands)
         if any(op is None for op in operands):
             return None
         return AndPlan(operands)  # type: ignore[arg-type]
     if isinstance(node, Or):
-        operands = tuple(_plan(op, indexed_fields) for op in node.operands)
+        operands = tuple(_plan(op, indexed_fields, compiled) for op in node.operands)
         if any(op is None for op in operands):
             return None
         return OrPlan(operands)  # type: ignore[arg-type]

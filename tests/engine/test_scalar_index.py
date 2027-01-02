@@ -756,6 +756,33 @@ def test_partial_filter_fallback_matches_scan(tmp_path, monkeypatch, expr):
         collection.close()
 
 
+@pytest.mark.parametrize("dtype", [DataType.FLOAT, DataType.DOUBLE])
+@pytest.mark.parametrize("expr", [
+    "score in [9.99]",
+    "score not in [0.1]",
+    "score in [0.0, 9.99]",
+])
+def test_floating_point_membership_matches_scan(tmp_path, dtype, expr):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+        FieldSchema(name="score", dtype=dtype),
+    ])
+    col = Collection("scores", str(tmp_path), schema)
+    try:
+        col.insert([
+            {"id": i, "vec": [i, 1], "score": score}
+            for i, score in enumerate([9.99, 0.1, -0.0, 0.0], start=1)
+        ])
+        col.flush()
+        expected = _query_and_search_ids(col, expr)
+        col.create_index("score", {"index_type": "INVERTED"})
+        col.load()
+        assert _query_and_search_ids(col, expr) == expected
+    finally:
+        col.close()
+
+
 @pytest.mark.parametrize("dtype,values,expr", [
     (DataType.FLOAT, [0.1, 0.2], "score in [0.1] and id > 0"),
     (DataType.FLOAT, [0.1, 0.2], "score not in [0.1] and id > 0"),

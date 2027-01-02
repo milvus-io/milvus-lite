@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
@@ -74,17 +75,25 @@ class ScalarInvertedIndex:
         null_mask = np.asarray([value is None for value in normalized], dtype=bool)
         buckets: Dict[Any, List[int]] = {}
         sorted_pairs: List[tuple[Any, int]] = []
+        nan_pairs: List[tuple[float, int]] = []
         for row_id, value in enumerate(normalized):
             if value is None:
                 continue
             buckets.setdefault(value, []).append(row_id)
-            sorted_pairs.append((value, row_id))
+            # NaN is unordered, so sorting it alongside ordinary values can
+            # leave even the non-NaN keys out of order for binary search.
+            if isinstance(value, float) and math.isnan(value):
+                nan_pairs.append((value, row_id))
+            else:
+                sorted_pairs.append((value, row_id))
 
         value_to_rows = {
             value: np.asarray(rows, dtype=np.int64)
             for value, rows in buckets.items()
         }
         sorted_pairs.sort(key=lambda item: item[0])
+        # Keep NaNs in the sidecar as non-null values, after positive infinity.
+        sorted_pairs.extend(nan_pairs)
         sorted_values = np.asarray([p[0] for p in sorted_pairs], dtype=_numpy_dtype(dtype))
         sorted_rows = np.asarray([p[1] for p in sorted_pairs], dtype=np.int64)
         return cls(field_name, dtype, row_count, null_mask, value_to_rows, sorted_values, sorted_rows)
@@ -164,12 +173,13 @@ class ScalarInvertedIndex:
         elif op == "<=":
             end = np.searchsorted(self.sorted_values, normalized, side="right")
             rows = self.sorted_rows[:end]
-        elif op == ">":
-            start = np.searchsorted(self.sorted_values, normalized, side="right")
-            rows = self.sorted_rows[start:]
         else:
-            start = np.searchsorted(self.sorted_values, normalized, side="left")
-            rows = self.sorted_rows[start:]
+            side = "right" if op == ">" else "left"
+            start = np.searchsorted(self.sorted_values, normalized, side=side)
+            end = len(self.sorted_rows)
+            if self.dtype in (DataType.FLOAT, DataType.DOUBLE):
+                end = np.searchsorted(self.sorted_values, np.nan, side="left")
+            rows = self.sorted_rows[start:end]
         mask[rows] = True
         return mask
 
