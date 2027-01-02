@@ -13,6 +13,7 @@ import tempfile
 
 import pytest
 from pymilvus import DataType, MilvusClient
+from pymilvus.exceptions import MilvusException
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +54,28 @@ class TestArrayEngine:
             assert len(rows) == 3
             assert rows[0]["tags"] == ["python", "ai"]
             assert rows[1]["scores"] == [80, 91, 75]
+
+    @pytest.mark.parametrize("invalid", [2.75, True, 2**63])
+    def test_integer_array_rejects_invalid_elements_atomically(self, invalid):
+        from milvus_lite.exceptions import SchemaValidationError
+
+        with tempfile.TemporaryDirectory() as d, closing(self._make_collection(d)) as col:
+            col.flush()
+            with pytest.raises(SchemaValidationError, match=r"scores.*\[1\]"):
+                col.upsert([
+                    {"id": 4, "vec": [1, 0, 0, 0], "scores": [1], "tags": []},
+                    {"id": 1, "scores": [1, invalid]},
+                ])
+            assert col.get([4]) == []
+            assert col.get([1])[0]["scores"] == [95, 88]
+
+    def test_integer_array_preserves_numpy_integers_and_nulls(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as d, closing(self._make_collection(d)) as col:
+            col.upsert([{"id": 1, "scores": (np.int64(-3), None, np.uint8(4))}])
+            col.flush()
+            assert col.get([1])[0]["scores"] == [-3, None, 4]
 
     def test_array_contains(self):
         with tempfile.TemporaryDirectory() as d, closing(
@@ -158,6 +181,31 @@ def test_grpc_array_create_insert_query(milvus_client):
     assert rows[0]["id"] == 2
 
     milvus_client.drop_collection("arr_grpc")
+
+
+def test_grpc_varchar_max_length_counts_utf8_bytes(milvus_client):
+    name = "varchar_limits"
+    schema = MilvusClient.create_schema(auto_id=False)
+    schema.add_field("id", DataType.VARCHAR, max_length=3, is_primary=True)
+    schema.add_field("vec", DataType.FLOAT_VECTOR, dim=2)
+    schema.add_field("tag", DataType.VARCHAR, max_length=3)
+    schema.add_field("tags", DataType.ARRAY, element_type=DataType.VARCHAR,
+                     max_capacity=5, max_length=3)
+    indexes = milvus_client.prepare_index_params()
+    indexes.add_index(field_name="vec", index_type="FLAT", metric_type="L2")
+    milvus_client.create_collection(name, schema=schema, index_params=indexes)
+
+    # Each string fits independently, including both elements of the array.
+    valid = {"id": "中", "vec": [1, 0], "tag": "éa", "tags": ["abc", "中"]}
+    milvus_client.insert(name, [valid])
+    for field, value in [("tag", "中a"), ("id", "🌱"), ("tags", ["ok", "中a"])]:
+        invalid = dict(valid, id="bad")
+        invalid[field] = value
+        with pytest.raises(MilvusException, match="max_length=3"):
+            milvus_client.insert(name, [dict(valid, id="new"), invalid])
+
+    rows = milvus_client.query(name, filter="", limit=10, output_fields=["id"])
+    assert [row["id"] for row in rows] == ["中"]
 
 
 def test_grpc_array_search_with_filter(milvus_client):

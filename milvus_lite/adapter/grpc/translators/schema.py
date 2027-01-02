@@ -188,17 +188,6 @@ def _decode_field(proto_field: schema_pb2.FieldSchema) -> FieldSchema:
                 f"{dim_str!r}"
             ) from e
 
-    if dtype == DataType.VARCHAR:
-        max_length_str = params.get("max_length")
-        if max_length_str:
-            try:
-                max_length = int(max_length_str)
-            except ValueError as e:
-                raise SchemaValidationError(
-                    f"VARCHAR field {proto_field.name!r} has non-integer "
-                    f"max_length {max_length_str!r}"
-                ) from e
-
     # FTS attributes from type_params
     enable_analyzer = params.get("enable_analyzer", "").lower() == "true"
     enable_match = params.get("enable_match", "").lower() == "true"
@@ -226,6 +215,17 @@ def _decode_field(proto_field: schema_pb2.FieldSchema) -> FieldSchema:
                 max_capacity = int(max_cap_str)
             except (ValueError, TypeError):
                 pass
+
+    if dtype == DataType.VARCHAR or element_type == DataType.VARCHAR:
+        max_length_str = params.get("max_length")
+        if max_length_str:
+            try:
+                max_length = int(max_length_str)
+            except ValueError as e:
+                raise SchemaValidationError(
+                    f"VARCHAR field {proto_field.name!r} has non-integer "
+                    f"max_length {max_length_str!r}"
+                ) from e
 
     # default_value
     default_value = _decode_default_value(proto_field, dtype)
