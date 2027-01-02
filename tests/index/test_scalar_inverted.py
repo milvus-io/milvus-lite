@@ -286,3 +286,19 @@ def test_python_projects_before_materialization():
     assert evaluate_python(compiled, table).to_pylist() == [True, True]
     table.num_rows = 0
     assert evaluate_python(compiled, table).to_pylist() == []
+
+
+@pytest.mark.parametrize("dtype", [DataType.FLOAT, DataType.DOUBLE])
+def test_nan_does_not_match_or_disrupt_ranges(tmp_path, dtype):
+    table = pa.table({"score": [3.0, float("nan"), 1.0, 2.0, None]})
+    index = ScalarInvertedIndex.build(table, "score", dtype)
+    path = str(tmp_path / "score.sidx")
+    index.save(path)
+
+    for idx in (index, ScalarInvertedIndex.load(path)):
+        for op, expected in [
+            ("<", [2]), ("<=", [2, 3]), (">", [0]), (">=", [0, 3]),
+            ("is null", [4]), ("!=", [0, 1, 2]),
+        ]:
+            mask = idx.match(ScalarPredicate(op, "score", value=2.0))
+            assert np.flatnonzero(mask).tolist() == expected, op
