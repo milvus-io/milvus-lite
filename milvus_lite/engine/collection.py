@@ -1904,6 +1904,12 @@ class Collection:
         The schema structure remains immutable; only schema-level
         properties such as TIMESTAMPTZ timezone are updated.
         """
+        self._publish_properties(self._schema_with_properties(properties, delete_keys))
+
+    def _schema_with_properties(
+        self, properties: Optional[Dict[str, Any]], delete_keys: Optional[List[str]],
+    ) -> CollectionSchema:
+        """Validate a candidate without changing the schema used by readers."""
         import copy
 
         next_schema = copy.deepcopy(self._schema)
@@ -1915,6 +1921,9 @@ class Collection:
         next_schema.properties = next_props
         validate_schema(next_schema, default_properties=self._database_properties)
 
+        return next_schema
+
+    def _publish_properties(self, next_schema: CollectionSchema) -> None:
         self._schema.properties = dict(next_schema.properties)
         self._filter_cache.clear()
 

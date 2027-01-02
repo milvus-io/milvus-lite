@@ -523,12 +523,13 @@ class MilvusLite:
         with self._collection_operation(database_name, name) as key:
             database_name, name = key
             col = self._get_or_open(*key)
-            col.alter_properties(properties=properties, delete_keys=delete_keys)
+            next_schema = col._schema_with_properties(properties, delete_keys)
             save_schema(
-                col.schema,
+                next_schema,
                 name,
                 os.path.join(self._collection_dir(name, database_name), SCHEMA_FILENAME),
             )
+            col._publish_properties(next_schema)
 
     @_locked
     def describe_database(self, name: str = DEFAULT_DATABASE_NAME) -> Dict[str, Any]:

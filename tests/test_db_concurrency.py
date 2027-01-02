@@ -396,6 +396,47 @@ def test_snapshot_does_not_block_catalog_reads(tmp_path, schema):
             snapshot.result(timeout=5)
 
 
+def test_collection_properties_failure_does_not_change_live_schema(tmp_path, schema):
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema, properties={"timezone": "UTC", "keep": 1})
+        db.create_alias("docs", "current")
+        with patch("milvus_lite.db.save_schema", side_effect=OSError("injected")):
+            with pytest.raises(OSError, match="injected"):
+                db.alter_collection_properties(
+                    "current", properties={"timezone": "Asia/Shanghai"}, delete_keys=["keep"],
+                )
+        assert col.schema.properties == {"timezone": "UTC", "keep": 1}
+        db.alter_collection_properties("docs", {"other": 2})
+
+    with MilvusLite(str(tmp_path)) as db:
+        assert db.get_collection("current").schema.properties == {
+            "timezone": "UTC", "keep": 1, "other": 2,
+        }
+
+
+def test_collection_properties_visible_only_after_save(tmp_path, schema):
+    writing, resume = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def pause(src, dst):
+        if os.path.basename(dst) == "schema.json":
+            writing.set()
+            assert resume.wait(timeout=10)
+        return replace(src, dst)
+
+    with MilvusLite(str(tmp_path)) as db, ThreadPoolExecutor(1) as pool:
+        col = db.create_collection("docs", schema, properties={"mode": "before"})
+        with patch("os.replace", pause):
+            update = pool.submit(db.alter_collection_properties, "docs", {"mode": "after"})
+            try:
+                assert writing.wait(timeout=5)
+                assert col.schema.properties == {"mode": "before"}
+            finally:
+                resume.set()
+            update.result(timeout=5)
+        assert col.schema.properties == {"mode": "after"}
+
+
 def test_alias_write_does_not_block_unrelated_reads(tmp_path, schema):
     writing, resume = threading.Event(), threading.Event()
     replace = os.replace
