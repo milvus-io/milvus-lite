@@ -282,6 +282,29 @@ def test_ip_scores_survive_storage_lifecycle(make_collection, state):
     assert [hit["distance"] for hit in hits] == pytest.approx([2.0, 1.5, 1.0, 0.5])
 
 
+@pytest.mark.parametrize("flushed", [False, True])
+def test_sparse_ip_range_filter_precedes_topk(col, flushed):
+    col.insert([_row(i, sparse={0: float(i)}) for i in range(1, 25)])
+    if flushed:
+        col.flush()
+
+    # More than five times (top_k + offset) scores exceed the upper bound.
+    hits = col.search(
+        [{0: 1.0}, {0: 2.0}], anns_field="sparse", top_k=2, offset=1,
+        radius=2.0, range_filter=6.0,
+    )
+    assert [[(h["id"], h["distance"]) for h in group] for group in hits] == [
+        [(5, 5.0), (4, 4.0)], [(2, 4.0)],
+    ]
+
+
+def test_sparse_ip_range_filter_matches_returned_score_precision(col):
+    col.insert([_row(sparse={0: 1.1})])
+    # The accumulated product is just above 1.375 before float32 rounding.
+    [hits] = col.search([{0: 1.25}], anns_field="sparse", range_filter=1.375)
+    assert [(h["id"], h["distance"]) for h in hits] == [(1, 1.375)]
+
+
 def test_ip_visibility_precedes_topk_across_partitions_and_versions(col):
     col.create_partition("other")
     col.insert([_row(1, sparse={0: 100.0}), _row(2, sparse={0: 90.0}), _row(3, sparse={0: 3.0})])
