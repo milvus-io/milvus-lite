@@ -152,6 +152,10 @@ def validate_schema(
         raise SchemaValidationError(
             f"primary key {pk.name!r} must not be nullable"
         )
+    if pk.default_value is not None:
+        raise SchemaValidationError(
+            f"primary key {pk.name!r} must not have a default value"
+        )
     if pk.auto_id and pk.dtype != DataType.INT64:
         raise SchemaValidationError(
             f"auto_id primary key {pk.name!r} must be INT64, got {pk.dtype.name}"

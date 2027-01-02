@@ -182,7 +182,10 @@ def _field_from_dict(d: Any, source: str) -> FieldSchema:
             f"schema file {source!r} unknown dtype {dtype_str!r}"
         ) from e
 
-    default_value = d.get("default_value")
+    # Older versions allowed primary key defaults. Keep those collections
+    # readable without silently assigning the same key to new rows.
+    is_primary = bool(d.get("is_primary", False))
+    default_value = None if is_primary else d.get("default_value")
     if dtype == DataType.SPARSE_FLOAT_VECTOR and isinstance(default_value, dict):
         # JSON object keys are strings. Restore sparse coordinates here only;
         # ordinary JSON defaults and caller-supplied keys keep their own types.
@@ -203,7 +206,7 @@ def _field_from_dict(d: Any, source: str) -> FieldSchema:
     return FieldSchema(
         name=str(name),
         dtype=dtype,
-        is_primary=bool(d.get("is_primary", False)),
+        is_primary=is_primary,
         auto_id=bool(d.get("auto_id", False)),
         dim=d.get("dim"),
         max_length=d.get("max_length"),
