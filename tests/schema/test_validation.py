@@ -144,6 +144,22 @@ def test_primary_key_nullable():
         ]))
 
 
+@pytest.mark.parametrize("dtype,default,auto_id", [
+    (DataType.INT64, 0, False),
+    (DataType.INT64, 42, True),
+    (DataType.VARCHAR, "", False),
+    (DataType.VARCHAR, "shared", False),
+])
+def test_primary_key_default_rejected(dtype, default, auto_id):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=dtype, is_primary=True,
+                    auto_id=auto_id, default_value=default),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=4),
+    ])
+    with pytest.raises(SchemaValidationError, match="primary key.*default"):
+        validate_schema(schema)
+
+
 def test_no_vector_field():
     with pytest.raises(SchemaValidationError, match="no vector field"):
         validate_schema(CollectionSchema(fields=[

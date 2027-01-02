@@ -61,6 +61,17 @@ def test_save_load_roundtrip(tmp_path):
         assert src.default_value == dst.default_value
 
 
+def test_legacy_primary_key_default_is_ignored_on_load(tmp_path):
+    schema = _full_schema()
+    schema.fields[0].default_value = "shared"
+    path = str(tmp_path / "schema.json")
+    save_schema(schema, "legacy", path)
+
+    _, loaded = load_schema(path)
+    assert loaded.fields[0].default_value is None
+    assert loaded.fields[-1].default_value == "(none)"
+
+
 def test_sparse_default_roundtrip_restores_integer_dimensions(tmp_path):
     """Sparse coordinate keys must recover their type without changing JSON fields."""
     sparse_default = {0: 0.5, 2**32 - 2: 0.25}
