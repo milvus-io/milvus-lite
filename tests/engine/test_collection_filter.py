@@ -271,6 +271,51 @@ def test_query_limit(col):
     assert len(out) == 2
 
 
+@pytest.mark.parametrize("flushed", [False, True])
+def test_query_page_avoids_candidate_vector_matrix(col, monkeypatch, flushed):
+    from milvus_lite.engine import collection
+
+    _populate(col)
+    if flushed:
+        col.flush()
+    sizes = []
+    assemble = collection.assemble_candidates
+
+    def record_size(*args, **kwargs):
+        result = assemble(*args, **kwargs)
+        sizes.append(result[2].nbytes)
+        return result
+
+    monkeypatch.setattr(collection, "assemble_candidates", record_size)
+    rows = col.query("age >= 25", output_fields=["vec"], limit=1)
+    assert rows == [{"id": "b", "vec": [0.0, 1.0, 0.0, 0.0]}]
+    assert sum(sizes) == 0
+
+
+@pytest.mark.parametrize("offset,limit,expected", [
+    (2, 1, ["d"]), (3, None, ["e"]), (5, 1, []), (0, 0, []),
+])
+def test_query_page_materializes_only_returned_rows(col, monkeypatch, offset, limit, expected):
+    from milvus_lite.search import assembler
+
+    _populate(col)
+    col.flush()
+    col.upsert([{"id": "b", "age": 26}])
+    seen = []
+    materialize = assembler.materialize_record
+
+    def record_row(source):
+        row = materialize(source)
+        seen.append(row["id"])
+        return row
+
+    monkeypatch.setattr(assembler, "materialize_record", record_row)
+    rows = col.query("age >= 25", output_fields=["id"], offset=offset,
+                     limit=limit, order_by_pk=True)
+    assert [r["id"] for r in rows] == expected
+    assert seen == expected
+
+
 def test_query_no_matches(col):
     _populate(col)
     out = col.query("age > 999")

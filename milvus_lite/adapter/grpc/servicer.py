@@ -434,12 +434,9 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
             # Handle count(*) aggregation
             if output_fields and "count(*)" in output_fields:
                 if expr:
-                    rows = col.query(
-                        expr,
-                        partition_names=partition_names,
-                        timezone=timezone,
+                    count = col.count_by_expr(
+                        expr, partition_names=partition_names, timezone=timezone,
                     )
-                    count = len(rows)
                 elif partition_names:
                     count = sum(
                         col.partition_num_entities(name)

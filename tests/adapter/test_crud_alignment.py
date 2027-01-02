@@ -83,6 +83,33 @@ def test_query_count_star_with_filter(milvus_client):
     milvus_client.drop_collection("cnt2")
 
 
+@pytest.mark.parametrize("flush", [False, True])
+def test_filtered_count_skips_materialization(milvus_client, monkeypatch, flush):
+    from milvus_lite.search import assembler
+
+    name = _setup(milvus_client, "cnt_mask")
+    _load(milvus_client, name)
+    if flush:
+        milvus_client.flush(name)
+    milvus_client.upsert(name, [
+        {"id": 7, "vec": [1.0, 0, 0, 0], "tag": "new", "score": 0},
+    ])
+    milvus_client.delete(name, ids=[8])
+
+    materialized = []
+    original = assembler.materialize_record
+
+    def record_call(source):
+        materialized.append(source)
+        return original(source)
+
+    monkeypatch.setattr(assembler, "materialize_record", record_call)
+    result = milvus_client.query(name, filter="score >= 50", output_fields=["count(*)"])
+    assert result[0]["count(*)"] == 3  # IDs 5, 6 and 9
+    assert not materialized
+    milvus_client.drop_collection(name)
+
+
 def test_query_count_star_no_filter(milvus_client):
     """count(*) with empty filter returns total count."""
     _setup(milvus_client, "cnt3")

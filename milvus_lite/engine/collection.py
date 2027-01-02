@@ -1302,6 +1302,30 @@ class Collection:
                     raise SchemaValidationError(f"sparse query field {vector_field!r}: {exc}") from exc
         return query_sparse
 
+    def count_by_expr(
+        self,
+        expr: str,
+        partition_names: Optional[List[str]] = None,
+        timezone: Optional[str] = None,
+    ) -> int:
+        """Count live filter matches without collecting vectors or result rows."""
+        from milvus_lite.search.bitmap import build_valid_mask
+
+        self._require_loaded()
+        compiled = self._compile_filter(expr, timezone=timezone)
+        segments, delta, mt = self._read_snapshot()
+        pks, seqs, _, _, matches = assemble_candidates(
+            segments=segments,
+            memtable=mt,
+            vector_field=None,
+            partition_names=partition_names,
+            filter_compiled=compiled,
+            indexed_filter_plan=self._indexed_filter_plan(compiled),
+            include_sources=False,
+        )
+        mask = build_valid_mask(pks, seqs, delta, filter_mask=matches, memtable=mt)
+        return int(mask.sum())
+
     def query(
         self,
         expr: Optional[str] = None,
@@ -1370,10 +1394,12 @@ class Collection:
                     for src in page
                 ]
 
-        all_pks, all_seqs, _all_vectors, all_rec_sources, filter_mask = assemble_candidates(
+        # Project requested vectors from the winning rows, without building
+        # a dense matrix for every candidate in a scalar query.
+        all_pks, all_seqs, _, all_rec_sources, filter_mask = assemble_candidates(
             segments=seg_snap,
             memtable=mt,
-            vector_field=self._vector_name,
+            vector_field=None,
             partition_names=partition_names,
             filter_compiled=compiled_filter,
             indexed_filter_plan=indexed_filter_plan,
@@ -1391,8 +1417,8 @@ class Collection:
             filter_mask=filter_mask, memtable=mt,
         )
 
-        # Deferred materialization: only materialize records that pass the mask.
-        effective_limit = (offset + limit) if limit is not None else None
+        # Apply pagination to row references before materializing any records.
+        stop = offset + max(0, limit) if limit is not None else None
         live_indices = np.flatnonzero(mask)
         if order_by_pk:
             live_indices = sorted(
@@ -1400,12 +1426,10 @@ class Collection:
                 key=lambda index: all_pks[int(index)],
             )
         out: List[dict] = []
-        for i in live_indices:
+        for i in live_indices[offset:stop]:
             rec = materialize_record(all_rec_sources[int(i)])
             out.append(project_record(rec, self._schema, projection_plan))
-            if effective_limit is not None and len(out) >= effective_limit:
-                break
-        return out[offset:]
+        return out
 
     def _index_dir(self, partition: str) -> str:
         """Phase 9.4: canonical path for a partition's index sidecar dir.
