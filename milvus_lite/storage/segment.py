@@ -277,7 +277,7 @@ class Segment:
             load_index_from_spec,
         )
 
-        path = self.index_file_path(index_dir, spec.index_type, field_name)
+        path = self.index_file_path(index_dir, spec.sidecar_type, field_name)
         vectors, _ = self.vector_data(field_name)
 
         if os.path.exists(path):

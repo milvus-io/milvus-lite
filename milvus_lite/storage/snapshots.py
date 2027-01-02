@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
 
 from milvus_lite.index.files import parse_index_sidecar_name
+from milvus_lite.index.spec import IndexSpec
 from milvus_lite.storage.paths import normalize_rel_path, persisted_rel_path
 
 
@@ -224,6 +225,7 @@ def snapshot_references(
 def collect_index_files(
     collection_dir: str,
     data_files: Dict[str, List[str]],
+    index_specs: Dict[str, IndexSpec],
 ) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {}
     for partition, files in data_files.items():
@@ -235,6 +237,10 @@ def collect_index_files(
         for entry in os.listdir(index_dir):
             sidecar = parse_index_sidecar_name(entry)
             if sidecar is None:
+                continue
+            # Other snapshots may pin earlier generations of the same index.
+            spec = index_specs.get(sidecar.field_name)
+            if spec is None or sidecar.index_type != spec.sidecar_type.lower():
                 continue
             if sidecar.source_stem in stems:
                 rels.append(persisted_rel_path("indexes", entry))

@@ -128,7 +128,7 @@ def _is_scalar_index_spec(spec: Optional[IndexSpec]) -> bool:
 
 def _index_file_suffix(spec: IndexSpec) -> str:
     return index_sidecar_suffix(
-        spec.field_name, spec.index_type, scalar=_is_scalar_index_spec(spec),
+        spec.field_name, spec.sidecar_type, scalar=_is_scalar_index_spec(spec),
     )
 
 
@@ -1417,6 +1417,19 @@ class Collection:
         """
         return os.path.join(self._data_dir, "partitions", partition, "indexes")
 
+    def _new_index_generation(self, field_name: str, index_type: str) -> int:
+        # A snapshot may pin the previous index. Even after the snapshot is
+        # dropped, the old file can survive until cleanup. Never reuse it on
+        # CREATE. Reopens use the generation persisted in the manifest.
+        suffix = index_sidecar_suffix(field_name, index_type, scalar=False)
+        for partition in self._manifest.list_partitions():
+            directory = self._index_dir(partition)
+            if os.path.isdir(directory):
+                with os.scandir(directory) as entries:
+                    if any(entry.name.endswith(suffix) for entry in entries):
+                        return self._manifest.version + 1
+        return 0
+
     def _require_loaded(self) -> None:
         """Phase 9.3 guard: search/get/query require loaded state.
 
@@ -1697,6 +1710,10 @@ class Collection:
                 metric_type=metric_type,
                 build_params=build_params,
                 search_params=dict(index_params.get("search_params") or {}),
+                sidecar_generation=(
+                    self._new_index_generation(field_name, index_type)
+                    if target.dtype == DataType.FLOAT_VECTOR else 0
+                ),
             )
 
             self._index_specs[field_name] = spec
@@ -1821,7 +1838,7 @@ class Collection:
         specs = self.index_specs_snapshot()
         spec = (specs.get(field_name) if field_name is not None
                 else next(iter(specs.values()), None))
-        return spec.to_dict() if spec else None
+        return spec.to_dict(include_storage=False) if spec else None
 
     def load(self) -> None:
         """Move to the loaded state. Build or load a VectorIndex per
@@ -2210,7 +2227,7 @@ class Collection:
         # File format: <data_stem>.<field>.<index_type>.idx/.sidx
         # Build {field → index_type_lower} so we can validate both parts.
         expected: Dict[str, str] = {
-            spec.field_name: spec.index_type.lower()
+            spec.field_name: spec.sidecar_type.lower()
             for spec in self._index_specs.values()
         }
         _snapshot_data_refs, _snapshot_delta_refs, snapshot_index_refs = snapshot_references(
