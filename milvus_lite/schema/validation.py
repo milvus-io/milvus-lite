@@ -477,6 +477,24 @@ def validate_record(
             )
 
 
+def validate_delete_keys(pks: list[Any], schema: CollectionSchema) -> None:
+    """Check all keys before Arrow can coerce them to a different primary key."""
+    from numpy import integer
+    from pyarrow import Scalar
+
+    field = _find_pk(schema)
+    check = _DTYPE_PYTHON_CHECK[field.dtype]
+    for i, key in enumerate(pks):
+        if isinstance(key, Scalar):
+            key = key.as_py()
+        elif isinstance(key, integer) and key.dtype.kind in "iu":
+            key = int(key)
+        if not check(key):
+            raise SchemaValidationError(
+                f"primary key {field.name!r} at index {i} must be {field.dtype.name}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Dynamic field separation
 # ---------------------------------------------------------------------------

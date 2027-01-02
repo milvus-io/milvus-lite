@@ -79,6 +79,7 @@ from milvus_lite.schema.arrow_builder import (
 from milvus_lite.schema.types import CollectionSchema
 from milvus_lite.schema.validation import (
     separate_dynamic_fields,
+    validate_delete_keys,
     validate_record,
     validate_schema,
 )
@@ -611,6 +612,7 @@ class Collection:
             raise PartitionNotFoundError(partition_name)
         if not pks:
             return 0
+        validate_delete_keys(pks, self._schema)
 
         target_partition = partition_name if partition_name is not None else ALL_PARTITIONS
 

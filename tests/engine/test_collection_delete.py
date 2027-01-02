@@ -11,6 +11,7 @@ Covers:
 """
 
 import os
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Event
 
@@ -56,6 +57,43 @@ def test_delete_pks_must_be_list(col):
 
 def test_delete_empty_list_returns_zero(col):
     assert col.delete([]) == 0
+
+
+@pytest.mark.parametrize("invalid", [1.75, True, 2**63, None])
+def test_delete_validates_keys_before_writing_any_tombstone(tmp_path, invalid):
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+    ])
+    with closing(Collection("c", str(tmp_path), schema)) as c:
+        c.insert([{"id": i, "vec": [1.0, 0.0]} for i in (1, 2)])
+        c.flush()
+        with pytest.raises(SchemaValidationError, match="id"):
+            c.delete([2, invalid])
+        assert [row["id"] for row in c.get([1, 2])] == [1, 2]
+    with closing(Collection("c", str(tmp_path), schema)) as c:
+        assert [row["id"] for row in c.get([1, 2])] == [1, 2]
+
+
+def test_delete_validates_keys_accepts_numpy_and_arrow_integers(tmp_path):
+    import numpy as np
+    import pyarrow as pa
+
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2),
+    ])
+    with closing(Collection("c", str(tmp_path), schema)) as c:
+        c.insert([{"id": i, "vec": [1.0, 0.0]} for i in (1, 2)])
+        assert c.delete([np.int64(1), pa.scalar(2)]) == 2
+        assert c.get([1, 2]) == []
+
+
+def test_delete_validates_keys_for_varchar(col):
+    col.insert([_make_record(0)])
+    with pytest.raises(SchemaValidationError, match="id"):
+        col.delete([b"doc_0000"])
+    assert len(col.get(["doc_0000"])) == 1
 
 
 def test_delete_unknown_partition_raises(col):
