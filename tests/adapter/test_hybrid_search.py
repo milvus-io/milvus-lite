@@ -555,6 +555,29 @@ def test_hybrid_group_by_hidden_field_not_output(milvus_client):
     milvus_client.drop_collection(name)
 
 
+@pytest.mark.parametrize("strict, expected", [
+    (None, [1, 2]),
+    (False, [1, 2]),
+    (True, [3, 4, 5]),
+])
+def test_strict_group_size(milvus_client, strict, expected):
+    """Only the lower-ranked category has three hits."""
+    name = _create_hybrid_collection(milvus_client, "strict_groups")
+    data = [[1.0, 0.0, 0.0, 0.0]]
+    req = AnnSearchRequest(data=data, anns_field="dense", param={}, limit=5)
+    options = dict(group_by_field="category", group_size=3, limit=1)
+    if strict is not None:
+        options["strict_group_size"] = strict
+
+    [hits] = milvus_client.search(name, data=data, anns_field="dense", **options)
+    assert sorted(hit["id"] for hit in hits) == expected
+    for ranker in (RRFRanker(), WeightedRanker(1.0)):
+        [hits] = milvus_client.hybrid_search(name, reqs=[req], ranker=ranker, **options)
+        assert sorted(hit["id"] for hit in hits) == expected
+
+    milvus_client.drop_collection(name)
+
+
 def test_hybrid_with_filter(milvus_client):
     """Sub-requests can have per-request filter expressions."""
     name = _create_hybrid_collection(milvus_client, "hybrid_filt")

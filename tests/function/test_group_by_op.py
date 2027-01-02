@@ -65,6 +65,18 @@ def test_group_by_offset():
     assert result.chunk(0)[0]["cat"] == "B"
 
 
+def test_strict_group_size_before_offset():
+    df = DataFrame([[
+        _hit(1, 0.9, "A"),
+        _hit(2, 0.8, "B"), _hit(3, 0.7, "B"),
+        _hit(4, 0.6, "C"), _hit(5, 0.5, "C"),
+    ], [_hit(6, 0.4, "D")]])
+    op = GroupByOp("cat", group_size=2, limit=1, offset=1, strict_group_size=True)
+    result = op.execute(_ctx(), df)
+    assert [row[ID_FIELD] for row in result.chunk(0)] == [4, 5]
+    assert result.chunk(1) == []
+
+
 def test_group_by_adds_group_score():
     df = DataFrame([[_hit(1, 0.9, "A")]])
     op = GroupByOp("cat", group_size=1, limit=1)

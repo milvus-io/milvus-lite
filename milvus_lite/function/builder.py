@@ -95,7 +95,7 @@ def build_hybrid_rerank_chain(
         strategy: ``"rrf"`` or ``"weighted"``.
         params: strategy-specific params (``k`` for RRF, ``weights`` for weighted).
         search_params: dict with ``limit``, ``offset``, ``round_decimal``,
-            ``group_by_field``, ``group_size``.
+            ``group_by_field``, ``group_size``, ``strict_group_size``.
 
     Returns:
         A :class:`FuncChain`.
@@ -372,6 +372,7 @@ def _build_rerank_tail(
             limit,
             offset,
             sort_descending=sort_descending,
+            strict_group_size=search_params.get("strict_group_size", False),
         )
     else:
         chain.sort(SCORE_FIELD, desc=sort_descending)
