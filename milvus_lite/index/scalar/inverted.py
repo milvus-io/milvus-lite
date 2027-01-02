@@ -158,6 +158,13 @@ class ScalarInvertedIndex:
         normalized = _normalize_value(value, self.dtype)
         if normalized is None or self.sorted_values.size == 0:
             return mask
+        # NumPy can promote signed rows and an unsigned boundary to
+        # float64, making INT64_MAX compare equal to 2**63.
+        if self.dtype == DataType.INT64:
+            if normalized >= 2**63:
+                return ~self.null_mask if op in ("<", "<=") else mask
+            if normalized < -(2**63):
+                return ~self.null_mask if op in (">", ">=") else mask
         if op == "<":
             end = np.searchsorted(self.sorted_values, normalized, side="left")
             rows = self.sorted_rows[:end]

@@ -23,6 +23,16 @@ def test_int_equality_and_range():
     assert np.flatnonzero(idx.match(ScalarPredicate("<=", "age", value=25))).tolist() == [0, 1, 3]
 
 
+@pytest.mark.parametrize("bound", [2**63, float(2**63), -(2**63) - 1])
+def test_int64_index_bounds_outside_domain(bound):
+    values = [None, -(2**63), 0, 2**63 - 2, 2**63 - 1]
+    idx = ScalarInvertedIndex.build(pa.table({"age": values}), "age", DataType.INT64)
+    for op in ("<", "<=", ">", ">="):
+        matches = op in ("<", "<=") if bound > 0 else op in (">", ">=")
+        mask = idx.match(ScalarPredicate(op, "age", value=bound))
+        assert mask.tolist() == [False] + [matches] * 4, op
+
+
 def test_in_and_null_semantics():
     idx = ScalarInvertedIndex.build(_table(), "category", DataType.VARCHAR)
 

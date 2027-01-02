@@ -39,6 +39,23 @@ def _index_files(data_dir, partition="_default"):
     return sorted(os.listdir(index_dir))
 
 
+def test_int64_index_bounds_do_not_delete_valid_rows(tmp_path):
+    col = Collection("c", str(tmp_path / "data"), _schema())
+    try:
+        rows = _rows()[:2]
+        rows[0]["age"] = 2**63 - 2
+        rows[1]["age"] = 2**63 - 1
+        col.insert(rows)
+        col.flush()
+        col.create_index("age", {"index_type": "INVERTED"})
+        col.load()
+
+        assert col.delete_by_expr("age >= 9223372036854775808.0") == []
+        assert sorted(_ids(col.query("9223372036854775808.0 > age"))) == [1, 2]
+    finally:
+        col.close()
+
+
 def test_scalar_index_query_matches_scan(tmp_path):
     scan = Collection("scan", str(tmp_path / "scan"), _schema())
     indexed = Collection("indexed", str(tmp_path / "indexed"), _schema())
