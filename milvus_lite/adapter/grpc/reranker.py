@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
+from milvus_lite.adapter.grpc.translators.search import parse_strict_group_size
+
 
 def parse_rank_params(kv_pairs) -> dict:
     """Decode rank_params KeyValuePair list from HybridSearchRequest.
@@ -35,7 +37,6 @@ def parse_rank_params(kv_pairs) -> dict:
     else:
         group_by_field = None
     group_size = raw.get("group_size")
-    strict_group_size = raw.get("strict_group_size")
 
     return {
         "strategy": raw.get("strategy", "rrf"),
@@ -44,7 +45,7 @@ def parse_rank_params(kv_pairs) -> dict:
         "offset": int(raw.get("offset", 0)),
         "group_by_field": group_by_field,
         "group_size": int(group_size) if group_size is not None else None,
-        "strict_group_size": bool(strict_group_size) if strict_group_size is not None else None,
+        "strict_group_size": parse_strict_group_size(raw.get("strict_group_size")),
     }
 
 

@@ -637,6 +637,7 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                     "offset": parsed.get("offset", 0),
                     "group_by_field": group_by_field,
                     "group_size": group_size,
+                    "strict_group_size": strict,
                     "metric_types": [parsed["metric_type"]],
                 }
                 chain = build_hybrid_function_score_chain(
@@ -1263,6 +1264,7 @@ class MilvusServicer(milvus_pb2_grpc.MilvusServiceServicer):
                 "offset": rp["offset"],
                 "group_by_field": gb_field,
                 "group_size": rp.get("group_size") or 1,
+                "strict_group_size": rp.get("strict_group_size") or False,
                 "metric_types": route_metrics,
             }
             if top_level_l2_func is not None:

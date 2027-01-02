@@ -43,6 +43,13 @@ _PH_SPARSE_FLOAT_VECTOR = 104
 _PH_VARCHAR = 21
 
 
+def parse_strict_group_size(value) -> Optional[bool]:
+    """PyMilvus also sends capitalized booleans that JSON leaves as strings."""
+    if isinstance(value, str):
+        return value.lower() in ("true", "1")
+    return bool(value) if value is not None else None
+
+
 def parse_search_request(request, default_metric_type: Optional[str] = None) -> dict:
     """Decode the engine-relevant fields from a SearchRequest.
 
@@ -126,9 +133,7 @@ def parse_search_request(request, default_metric_type: Optional[str] = None) -> 
     group_size = raw_params.get("group_size")
     if group_size is not None:
         group_size = int(group_size)
-    strict_group_size = raw_params.get("strict_group_size")
-    if strict_group_size is not None:
-        strict_group_size = bool(strict_group_size)
+    strict_group_size = parse_strict_group_size(raw_params.get("strict_group_size"))
 
     function_score_message = getattr(request, "function_score", None)
     function_score = decode_hybrid_function_score(function_score_message)

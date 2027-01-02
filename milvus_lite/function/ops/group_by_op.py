@@ -13,7 +13,7 @@ from milvus_lite.function.types import GROUP_SCORE_FIELD, SCORE_FIELD, FuncConte
 class GroupByOp(Operator):
     """Per-chunk grouped search.
 
-    1. Group by ``field``
+    1. Group by ``field``, dropping undersized groups if ``strict_group_size`` is set
     2. Within each group, sort by ``$score`` DESC, keep top ``group_size``
     3. Compute ``$group_score`` using *scorer* (max / sum / avg)
     4. Sort groups by ``$group_score`` DESC
@@ -33,11 +33,13 @@ class GroupByOp(Operator):
         offset: int = 0,
         scorer: str = "max",
         sort_descending: bool = True,
+        strict_group_size: bool = False,
     ) -> None:
         if scorer not in self._VALID_SCORERS:
             raise ValueError(f"Unknown group scorer: {scorer!r}")
         self._field = field
         self._group_size = group_size
+        self._strict_group_size = strict_group_size
         self._limit = limit
         self._offset = offset
         self._scorer = scorer
@@ -57,6 +59,8 @@ class GroupByOp(Operator):
             # 2. Per-group sort + truncate
             scored_groups = []
             for key, hits in groups.items():
+                if self._strict_group_size and len(hits) < self._group_size:
+                    continue
                 hits.sort(
                     key=lambda r: r.get(SCORE_FIELD, 0),
                     reverse=self._sort_descending,

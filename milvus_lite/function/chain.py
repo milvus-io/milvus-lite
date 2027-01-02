@@ -97,6 +97,7 @@ class FuncChain:
         offset: int = 0,
         scorer: str = "max",
         sort_descending: bool = True,
+        strict_group_size: bool = False,
     ) -> FuncChain:
         """Add a :class:`GroupByOp`."""
         from milvus_lite.function.ops.group_by_op import GroupByOp
@@ -109,6 +110,7 @@ class FuncChain:
                 offset,
                 scorer,
                 sort_descending=sort_descending,
+                strict_group_size=strict_group_size,
             )
         )
 
