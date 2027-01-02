@@ -142,6 +142,38 @@ def test_decode_vector_dim_slicing_correct():
 # Nullable fields via valid_data
 # ---------------------------------------------------------------------------
 
+def test_dense_validity_all_null_without_coordinates():
+    fd = schema_pb2.FieldData(field_name="vec", type=101, valid_data=[False, False])
+    fd.vectors.dim = 2
+    assert fields_data_to_records([fd], 2) == [{"vec": None}, {"vec": None}]
+
+
+@pytest.mark.parametrize("vectors", [
+    [[0, 0], [1, 2]],
+    [[7, 8], [0, 0], [1, 2]],
+])
+def test_dense_validity_keeps_real_zero_vector(vectors):
+    fd = _vector_fd("vec", 2, vectors)
+    fd.valid_data.extend([False, True, True])
+    rows = fields_data_to_records([fd], 3)
+    assert [r["vec"] for r in rows] == [None, [0., 0.], [1., 2.]]
+
+
+@pytest.mark.parametrize("valid", [[True], [True, True, False]])
+def test_dense_validity_checks_mask_length(valid):
+    fd = _vector_fd("vec", 2, [[1, 2], [3, 4]])
+    fd.valid_data.extend(valid)
+    with pytest.raises(SchemaValidationError, match="valid_data length"):
+        fields_data_to_records([fd], 2)
+
+
+def test_dense_validity_requires_coordinates_for_non_null_rows():
+    fd = schema_pb2.FieldData(field_name="vec", type=101, valid_data=[False, True])
+    fd.vectors.dim = 2
+    with pytest.raises(SchemaValidationError, match="no float_vector data"):
+        fields_data_to_records([fd], 2)
+
+
 def test_decode_nullable_field_with_valid_data_mask():
     fd = _scalar_fd(
         "title", 21, "string_data",
@@ -150,6 +182,35 @@ def test_decode_nullable_field_with_valid_data_mask():
     )
     records = fields_data_to_records([fd], num_rows=5)
     assert [r["title"] for r in records] == ["a", None, "c", None, "e"]
+
+
+def test_nullable_sparse_all_null_without_payload():
+    # PyMilvus 2.6 omits the vectors message for a fully null batch.
+    fd = schema_pb2.FieldData(field_name="sparse", type=104, valid_data=[False, False])
+    assert fields_data_to_records([fd], num_rows=2) == [{"sparse": None}] * 2
+
+
+def test_nullable_sparse_requires_payload_for_valid_rows():
+    fd = schema_pb2.FieldData(field_name="sparse", type=104, valid_data=[True, False])
+    with pytest.raises(SchemaValidationError):
+        fields_data_to_records([fd], num_rows=2)
+
+
+def test_nullable_sparse_full_payload_respects_validity():
+    from milvus_lite.analyzer.sparse import sparse_to_bytes
+
+    fd = schema_pb2.FieldData(field_name="sparse", type=104, valid_data=[False, True])
+    fd.vectors.sparse_float_vector.contents.extend([b"", sparse_to_bytes({1: 2.0})])
+    assert fields_data_to_records([fd], num_rows=2) == [
+        {"sparse": None}, {"sparse": {1: 2.0}},
+    ]
+
+
+def test_nullable_sparse_rejects_wrong_validity_length():
+    fd = schema_pb2.FieldData(field_name="sparse", type=104, valid_data=[False])
+    fd.vectors.sparse_float_vector.contents.extend([b"", b""])
+    with pytest.raises(SchemaValidationError, match="valid_data length"):
+        fields_data_to_records([fd], num_rows=2)
 
 
 def test_decode_valid_data_length_mismatch_raises():
@@ -452,3 +513,16 @@ def test_encode_vector_wrong_length_raises():
     ]
     with pytest.raises(SchemaValidationError, match="length"):
         records_to_fields_data(records_in, schema)
+
+
+def test_nullable_dense_vectors_use_compact_payload():
+    schema = CollectionSchema(fields=[
+        FieldSchema(name="id", dtype=DataType.INT64, is_primary=True),
+        FieldSchema(name="vec", dtype=DataType.FLOAT_VECTOR, dim=2, nullable=True),
+    ])
+    rows = [{"id": 1, "vec": None}, {"id": 2, "vec": [0, 0]}, {"id": 3, "vec": [1, 2]}]
+    fields = records_to_fields_data(rows, schema)
+    vec = next(fd for fd in fields if fd.field_name == "vec")
+    assert list(vec.valid_data) == [False, True, True]
+    assert list(vec.vectors.float_vector.data) == [0, 0, 1, 2]
+    assert fields_data_to_records(fields, num_rows=3) == rows

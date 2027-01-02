@@ -64,6 +64,24 @@ def test_insert_returns_inserted_ids(milvus_client):
     assert sorted(res["ids"]) == [0, 1, 2, 3, 4]
 
 
+def test_insert_all_null_dense_vectors(milvus_client):
+    name = "all_null_dense"
+    schema = milvus_client.create_schema(auto_id=False)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("vec", DataType.FLOAT_VECTOR, dim=2, nullable=True)
+    index = milvus_client.prepare_index_params()
+    index.add_index("vec", index_type="FLAT", metric_type="L2")
+    milvus_client.create_collection(name, schema=schema, index_params=index)
+    milvus_client.insert(name, [{"id": 1, "vec": None}, {"id": 2, "vec": None}])
+    milvus_client.insert(name, [{"id": 3, "vec": [0.0, 0.0]}])
+    milvus_client.flush(name)
+
+    rows = milvus_client.query(name, filter="id > 0", output_fields=["vec"])
+    assert {r["id"]: r["vec"] for r in rows} == {1: None, 2: None, 3: [0.0, 0.0]}
+    [hits] = milvus_client.search(name, data=[[0.0, 0.0]], limit=3)
+    assert [h["id"] for h in hits] == [3]
+
+
 def test_insert_multiple_batches_accumulates(milvus_client):
     milvus_client.create_collection("demo", schema=_make_schema())
     milvus_client.insert("demo", [_row(i) for i in range(3)])

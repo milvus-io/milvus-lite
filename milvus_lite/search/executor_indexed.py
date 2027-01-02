@@ -172,7 +172,7 @@ def execute_search_with_index(
     mt_pks, mt_seqs, mt_vecs, mt_row_refs, mt_table = memtable.to_search_snapshot(
         vector_field=vector_field,
         partition_names=partition_names,
-        include_table=compiled_filter is not None,
+        include_table=compiled_filter is not None or memtable.is_nullable(vector_field),
     )
 
     # If we have nothing in scope at all, return empty.
@@ -207,6 +207,12 @@ def execute_search_with_index(
             )
         if mt_pks and mt_table is not None:
             mt_filter_mask = evaluate_mask(compiled_filter, mt_table)
+
+    # Keep null rows in the sequence map so an upsert to null still hides
+    # an older vector. Exclude them only from distance calculations.
+    if mt_table is not None and mt_table[vector_field].null_count:
+        valid = mt_table[vector_field].is_valid().to_numpy()
+        mt_filter_mask = valid if mt_filter_mask is None else mt_filter_mask & valid
 
     # ── 3. per-source recall ────────────────────────────────────
     # Per query, accumulate (distance, source_idx, local_id) candidate

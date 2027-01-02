@@ -372,13 +372,11 @@ def _extract_vector_array(
     flat = arr.values.to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
     vectors = flat.reshape(n, dim)
 
-    # Check for Arrow-level nulls (from in-memory Arrow tables, e.g. MemTable)
     if arr.null_count > 0:
-        null_mask = np.ones(n, dtype=bool)
-        for i in range(n):
-            if not arr[i].is_valid:
-                null_mask[i] = False
-                vectors[i] = 0.0  # zero-fill for numpy consistency
+        null_mask = arr.is_valid().to_numpy(zero_copy_only=False)
+        # Arrow may expose a read-only view of the child values.
+        vectors = vectors.copy()
+        vectors[~null_mask] = 0.0
         return vectors, null_mask
 
     return vectors, None

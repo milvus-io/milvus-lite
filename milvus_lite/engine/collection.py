@@ -2359,18 +2359,6 @@ class Collection:
                     for v in cols[f.name]
                 ]
 
-        # Replace None with zero vectors for nullable FLOAT_VECTOR fields.
-        # Arrow Parquet doesn't support null in FixedSizeList, so we store
-        # zeros and rely on the null info being tracked at read time by
-        # checking if the vector is all-zeros (or via valid_data on gRPC).
-        for f in self._schema.fields:
-            if f.dtype == DataType.FLOAT_VECTOR and f.nullable and f.dim:
-                zero = [0.0] * f.dim
-                cols[f.name] = [
-                    v if v is not None else zero
-                    for v in cols[f.name]
-                ]
-
         return pa.RecordBatch.from_pydict(cols, schema=self._wal_data_schema)
 
     def _build_wal_delta_batch(
