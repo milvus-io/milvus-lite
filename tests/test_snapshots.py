@@ -346,6 +346,50 @@ def test_snapshot_pins_index_files_after_drop_index(tmp_path, schema):
         db.close()
 
 
+@pytest.mark.parametrize("keep_old", [True, False])
+def test_recreated_index_does_not_reuse_snapshot_sidecar(tmp_path, schema, keep_old):
+    pytest.importorskip("faiss")
+
+    def nearest(col, metric):
+        col.load()
+        [hits] = col.search([[1.0, 0.0, 0.0, 0.0]], top_k=1, metric_type=metric)
+        return hits[0]["id"], hits[0]["distance"]
+
+    db = MilvusLite(str(tmp_path))
+    try:
+        col = db.create_collection("docs", schema)
+        col.insert([_record(1), _record(10)])
+        col.flush()
+        col.create_index("vec", {"index_type": "HNSW", "metric_type": "L2"})
+        assert nearest(col, "L2") == ("doc_0001", 0.0)
+        old = db.create_snapshot("docs", "l2")
+        col.release()
+        col.drop_index("vec")
+        if not keep_old:
+            db.drop_snapshot("docs", "l2")
+
+        col.create_index("vec", {"index_type": "HNSW", "metric_type": "IP"})
+        assert nearest(col, "IP") == ("doc_0010", 10.0)
+        new = db.create_snapshot("docs", "ip")
+        assert "sidecar_generation" not in col.get_index_info("vec")
+        old_files = set(old["index_files"]["_default"])
+        new_files = set(new["index_files"]["_default"])
+        assert len(new_files) == 1 and new_files.isdisjoint(old_files)
+    finally:
+        db.close()
+
+    db = MilvusLite(str(tmp_path))
+    try:
+        assert nearest(db.get_collection("docs"), "IP") == ("doc_0010", 10.0)
+        if keep_old:
+            original = db.restore_snapshot("docs", "l2", "original")
+            assert nearest(original, "L2") == ("doc_0001", 0.0)
+        restored = db.restore_snapshot("docs", "ip", "replacement")
+        assert nearest(restored, "IP") == ("doc_0010", 10.0)
+    finally:
+        db.close()
+
+
 def test_restored_snapshot_starts_with_clean_wal_state(tmp_path, schema):
     db = MilvusLite(str(tmp_path / "db"))
     try:
@@ -380,9 +424,9 @@ def test_create_snapshot_drains_background_before_collecting_indexes(
         def fake_wait_for_bg(*_args, **_kwargs):
             drained["value"] = True
 
-        def fake_collect_index_files(collection_dir, data_files):
+        def fake_collect_index_files(collection_dir, data_files, index_specs):
             assert drained["value"]
-            return original_collect(collection_dir, data_files)
+            return original_collect(collection_dir, data_files, index_specs)
 
         monkeypatch.setattr(col, "_wait_for_bg", fake_wait_for_bg)
         monkeypatch.setattr(db_module, "collect_index_files", fake_collect_index_files)

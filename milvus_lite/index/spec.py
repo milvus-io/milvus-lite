@@ -42,6 +42,8 @@ class IndexSpec:
             ``{"M": 16, "efConstruction": 200}``. For BRUTE_FORCE: ``{}``.
         search_params: implementation-specific search-time defaults.
             For HNSW: ``{"ef": 64}``. Search RPC may override per call.
+        sidecar_generation: manifest version used to disambiguate a replacement
+            index. Zero preserves the original filenames for existing collections.
     """
 
     field_name: str
@@ -49,6 +51,13 @@ class IndexSpec:
     metric_type: str
     build_params: Dict[str, Any]
     search_params: Dict[str, Any] = field(default_factory=dict)
+    sidecar_generation: int = 0
+
+    @property
+    def sidecar_type(self) -> str:
+        if self.sidecar_generation:
+            return f"{self.index_type}-{self.sidecar_generation}"
+        return self.index_type
 
     def __post_init__(self) -> None:
         # Frozen dataclass post-init validation. Cheap, surfaces obvious
@@ -71,15 +80,18 @@ class IndexSpec:
         if isinstance(self.search_params, dict):
             object.__setattr__(self, "search_params", MappingProxyType(self.search_params))
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, include_storage: bool = True) -> dict:
         """Serialize to a JSON-friendly dict for Manifest persistence."""
-        return {
+        result = {
             "field_name": self.field_name,
             "index_type": self.index_type,
             "metric_type": self.metric_type,
             "build_params": dict(self.build_params),
             "search_params": dict(self.search_params),
         }
+        if include_storage and self.sidecar_generation:
+            result["sidecar_generation"] = self.sidecar_generation
+        return result
 
     @classmethod
     def from_dict(cls, d: dict) -> "IndexSpec":
@@ -90,4 +102,5 @@ class IndexSpec:
             metric_type=d["metric_type"],
             build_params=dict(d.get("build_params") or {}),
             search_params=dict(d.get("search_params") or {}),
+            sidecar_generation=int(d.get("sidecar_generation", 0)),
         )

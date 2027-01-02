@@ -368,7 +368,7 @@ class MilvusLite:
                     col._manifest.save()
                 data_files = col._manifest.get_all_data_files()
                 delta_files = col._manifest.get_all_delta_files()
-                index_files = collect_index_files(col_dir, data_files)
+                index_files = collect_index_files(col_dir, data_files, col._manifest.index_specs)
                 return create_snapshot_metadata(
                     collection_dir=col_dir,
                     collection_name=collection_name,
