@@ -126,8 +126,12 @@ class MilvusLite:
         self._lock_path = os.path.join(data_dir, LOCK_FILENAME)
         self._lock_fd: Optional[int] = None
         self._acquire_lock()
-        os.makedirs(self._database_staging_root(), exist_ok=True)
-        self._cleanup_database_staging()
+        try:
+            os.makedirs(self._database_staging_root(), exist_ok=True)
+            self._cleanup_database_staging()
+        except BaseException:
+            self._release_lock()
+            raise
 
         self._collections: Dict[_CollectionKey, Collection] = {}
         self._aliases_by_db: Dict[str, Dict[str, str]] = {}
@@ -489,19 +493,38 @@ class MilvusLite:
                 index_specs = col._manifest.index_specs
                 schema_version = col._manifest.schema_version
                 was_loaded = col.load_state == "loaded"
-            self._close_collection(key)
+            # Prepare the empty collection without touching the live directory.
+            stage = tempfile.mkdtemp(prefix="truncate-", dir=self._database_staging_root())
+            new = os.path.join(stage, "new")
+            old = os.path.join(stage, "old", database_name, name)
+            try:
+                os.mkdir(new)
+                save_schema(schema, name, os.path.join(new, SCHEMA_FILENAME))
+                manifest = Manifest(new)
+                for partition_name in partition_names:
+                    if not manifest.has_partition(partition_name):
+                        manifest.add_partition(partition_name)
+                for spec in index_specs.values():
+                    manifest.set_index_spec(spec)
+                manifest.schema_version = schema_version
+                manifest.save()
+                os.makedirs(os.path.dirname(old))
+                self._close_collection(key)
+            except BaseException:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise
 
-            shutil.rmtree(col_dir, ignore_errors=False)
-            os.makedirs(col_dir, exist_ok=False)
-            save_schema(schema, name, os.path.join(col_dir, SCHEMA_FILENAME))
-            manifest = Manifest(col_dir)
-            for partition_name in partition_names:
-                if not manifest.has_partition(partition_name):
-                    manifest.add_partition(partition_name)
-            for spec in index_specs.values():
-                manifest.set_index_spec(spec)
-            manifest.schema_version = schema_version
-            manifest.save()
+            # Installing "new" commits the truncate. If rollback itself fails,
+            # keep both directories for the next open to recover.
+            os.rename(col_dir, old)
+            try:
+                os.rename(new, col_dir)
+            except BaseException:
+                os.rename(old, col_dir)
+                shutil.rmtree(stage, ignore_errors=True)
+                raise
+            shutil.rmtree(stage, ignore_errors=True)
+
             fresh = Collection(
                 name,
                 col_dir,
@@ -809,6 +832,16 @@ class MilvusLite:
         root = self._database_staging_root()
         for entry in os.listdir(root):
             path = os.path.join(root, entry)
+            if entry.startswith("truncate-") and os.path.isdir(path) and not os.path.islink(path):
+                # Restore before cleanup if the process stopped between renames.
+                # Let a failed restore abort opening rather than discard the backup.
+                contents = os.listdir(path)
+                if "new" in contents and "old" in contents:
+                    old = os.path.join(path, "old")
+                    for database in os.listdir(old):
+                        parent = os.path.join(old, database)
+                        for name in os.listdir(parent):
+                            os.rename(os.path.join(parent, name), self._collection_dir(name, database))
             try:
                 if os.path.isdir(path) and not os.path.islink(path):
                     shutil.rmtree(path)

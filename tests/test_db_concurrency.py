@@ -496,6 +496,62 @@ def test_schema_save_failure_cleanup(tmp_path, schema):
         assert schema.properties == {}
 
 
+@pytest.mark.parametrize("failure", ["schema", "manifest", "install"])
+def test_failed_truncate_preserves_rows_and_snapshot(tmp_path, schema, failure):
+    rename = os.rename
+    live = tmp_path / "collections" / "docs"
+
+    def fail_install(src, dst):
+        if os.fspath(dst) == str(live) and os.path.basename(src) == "new":
+            raise OSError("injected")
+        rename(src, dst)
+
+    failures = {
+        "schema": patch("milvus_lite.db.save_schema", side_effect=OSError("injected")),
+        "manifest": patch("milvus_lite.db.Manifest.save", side_effect=OSError("injected")),
+        "install": patch("os.rename", fail_install),
+    }
+    with MilvusLite(str(tmp_path)) as db:
+        col = db.create_collection("docs", schema)
+        col.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
+        db.create_snapshot("docs", "before")
+        db.create_alias("docs", "current")
+        with failures[failure], pytest.raises(OSError, match="injected"):
+            db.truncate_collection("current")
+        assert db.get_collection("current").num_entities == 1
+
+    with MilvusLite(str(tmp_path)) as db:
+        assert db.get_collection("current").query(None, output_fields=["id"]) == [{"id": 1}]
+        db.restore_snapshot("docs", "before", "copy")
+        assert db.get_collection("copy").num_entities == 1
+        db.truncate_collection("current")
+        assert db.get_collection("docs").num_entities == 0
+        assert not db.list_snapshots("docs")
+        assert not any((tmp_path / ".database-staging").iterdir())
+
+
+def test_reopen_recovers_interrupted_truncate(tmp_path, schema):
+    with MilvusLite(str(tmp_path)) as db:
+        db.create_database("tenant")
+        col = db.create_collection("docs", schema, database_name="tenant")
+        col.insert([{"id": 1, "vec": [1, 0, 0, 0]}])
+
+    # The process stopped between moving the original and installing the replacement.
+    live = tmp_path / "databases" / "tenant" / "collections" / "docs"
+    stage = tmp_path / ".database-staging" / "truncate-interrupted"
+    (stage / "new").mkdir(parents=True)
+    backup = stage / "old" / "tenant" / "docs"
+    backup.parent.mkdir(parents=True)
+    live.rename(backup)
+    with patch("os.rename", side_effect=OSError("busy")):
+        with pytest.raises(OSError, match="busy"):
+            MilvusLite(str(tmp_path))
+    assert backup.is_dir()
+    with MilvusLite(str(tmp_path)) as db:
+        assert db.get_collection("docs", database_name="tenant").num_entities == 1
+        assert not stage.exists()
+
+
 def test_truncate_preserves_index_specs(tmp_path, schema):
     expected_index = {
         "field_name": "vec",
