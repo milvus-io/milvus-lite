@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional, Tuple
 
+import numpy as np
+
 from milvus_lite.exceptions import SchemaValidationError
 from milvus_lite.schema.types import (
     CollectionSchema,
@@ -314,6 +316,17 @@ def _function_output_field_names(schema: CollectionSchema) -> frozenset[str]:
     return frozenset(names)
 
 
+def _validate_varchar_length(field: FieldSchema, value: Any) -> None:
+    if field.max_length is None or not isinstance(value, str):
+        return
+    length = len(value) if value.isascii() else len(value.encode("utf-8"))
+    if length > field.max_length:
+        raise SchemaValidationError(
+            f"VARCHAR field {field.name!r} value length {length} bytes "
+            f"exceeds max_length={field.max_length}"
+        )
+
+
 def validate_record(
     record: dict,
     schema: CollectionSchema,
@@ -396,11 +409,29 @@ def validate_record(
                         f"ARRAY field {f.name!r} must be list/tuple, "
                         f"got {type(val).__name__}"
                     )
+                # Arrow silently truncates floating-point elements in integer lists.
+                if f.element_type in (
+                    DataType.INT8, DataType.INT16, DataType.INT32, DataType.INT64,
+                ):
+                    check_element = _DTYPE_PYTHON_CHECK[f.element_type]
+                    for i, element in enumerate(val):
+                        if element is None:
+                            continue
+                        if isinstance(element, np.generic) and element.dtype.kind in "iu":
+                            element = int(element)
+                        if not check_element(element):
+                            raise SchemaValidationError(
+                                f"ARRAY field {f.name!r}[{i}] does not match "
+                                f"element type {f.element_type.name}"
+                            )
                 if f.max_capacity is not None and len(val) > f.max_capacity:
                     raise SchemaValidationError(
                         f"ARRAY field {f.name!r} has {len(val)} elements, "
                         f"exceeds max_capacity={f.max_capacity}"
                     )
+                if f.element_type == DataType.VARCHAR and f.max_length is not None:
+                    for item in val:
+                        _validate_varchar_length(f, item)
             elif not f.nullable and f.default_value is None:
                 raise SchemaValidationError(
                     f"ARRAY field {f.name!r} missing and not nullable / no default"
@@ -452,13 +483,8 @@ def validate_record(
                 raise SchemaValidationError(
                     f"field {f.name!r} value {value!r} does not match dtype {f.dtype}"
                 ) from e
-        # VARCHAR max_length check
-        if f.dtype == DataType.VARCHAR and f.max_length is not None:
-            if isinstance(value, str) and len(value) > f.max_length:
-                raise SchemaValidationError(
-                    f"VARCHAR field {f.name!r} value length {len(value)} "
-                    f"exceeds max_length={f.max_length}"
-                )
+        if f.dtype == DataType.VARCHAR:
+            _validate_varchar_length(f, value)
         check = _DTYPE_PYTHON_CHECK.get(f.dtype)
         if check is None:
             continue
